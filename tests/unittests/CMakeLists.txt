@@ -8,6 +8,7 @@ foreach(CMD
     memory_stream
     read_xyz_traj
     parse_error
+    pathtube_unit
   )
   add_executable(${CMD} ${CMD}.cpp)
   target_link_libraries(${CMD} PRIVATE colvars)
