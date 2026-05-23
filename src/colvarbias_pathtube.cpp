@@ -24,12 +24,22 @@
 //   P7: traj + profile output
 //   P8: state I/O
 
-#include <ostream>
+#include <algorithm>
+#include <cmath>
 #include <istream>
+#include <limits>
+#include <ostream>
+#include <sstream>
+#include <string>
+#include <vector>
 
+#include "colvar.h"
 #include "colvarbias_pathtube.h"
 #include "colvarmodule.h"
+#include "colvarparse.h"
+#include "colvarproxy.h"
 #include "colvars_memstream.h"
+#include "colvarvalue.h"
 
 
 colvarbias_pathtube::colvarbias_pathtube(colvarmodule *cvmodule_in,
@@ -46,13 +56,293 @@ colvarbias_pathtube::~colvarbias_pathtube() = default;
 
 int colvarbias_pathtube::init(std::string const &conf)
 {
-  int const error_code = colvarbias::init(conf);
+  int error_code = colvarbias::init(conf);
   if (error_code != COLVARS_OK) return error_code;
 
-  // PHASE 2 fills this in. For now, just accept the keyword block so
-  // the bias parses cleanly and the registration plumbing can be
-  // exercised end-to-end.
-  return COLVARS_OK;
+  enable(f_cvb_apply_force);
+  enable(f_cvb_scalar_variables);
+  enable(f_cvb_history_dependent);
+
+  // Two scalar colvars: z, then s.
+  if (num_variables() != 2) {
+    return cvmodule->error("Error: pathtube bias \"" + name +
+                           "\" requires exactly two colvars (z then s); got " +
+                           cvm::to_str(num_variables()) + ".\n",
+                           COLVARS_INPUT_ERROR);
+  }
+  for (size_t i = 0; i < num_variables(); i++) {
+    if (colvars[i]->value().type() != colvarvalue::type_scalar) {
+      return cvmodule->error("Error: pathtube bias \"" + name +
+                             "\" requires scalar colvars; \"" + colvars[i]->name +
+                             "\" is not scalar.\n", COLVARS_INPUT_ERROR);
+    }
+  }
+
+  // ---- Mode + adapt method ----
+  std::string mode_str = "adaptive";
+  get_keyval(conf, "mode", mode_str, mode_str);
+  if (mode_str == "prescribed")    mode = MODE_PRESCRIBED;
+  else if (mode_str == "adaptive") mode = MODE_ADAPTIVE;
+  else {
+    return cvmodule->error("Error: pathtube \"mode\" must be prescribed or "
+                           "adaptive; got \"" + mode_str + "\".\n",
+                           COLVARS_INPUT_ERROR);
+  }
+
+  std::string method_str = "contour";
+  get_keyval(conf, "adaptMethod", method_str, method_str);
+  if (method_str == "contour") adapt_method = ADAPT_CONTOUR;
+  else if (method_str == "xl") adapt_method = ADAPT_XL;
+  else {
+    return cvmodule->error("Error: pathtube \"adaptMethod\" must be contour "
+                           "or xl; got \"" + method_str + "\".\n",
+                           COLVARS_INPUT_ERROR);
+  }
+
+  get_keyval(conf, "zMaxAsymmetric", z_max_asymmetric, z_max_asymmetric);
+
+  // ---- s-grid + wall ----
+  get_keyval(conf, "forceConstant", force_k,       force_k);
+  get_keyval(conf, "nBins",         n_bins,        n_bins);
+  get_keyval(conf, "binSmoothing",  bin_smoothing, bin_smoothing);
+
+  std::vector<cvm::real> s_range_in;
+  if (!get_keyval(conf, "sRange", s_range_in, std::vector<cvm::real>())) {
+    return cvmodule->error("Error: pathtube requires keyword sRange "
+                           "(two reals: s_min s_max).\n", COLVARS_INPUT_ERROR);
+  }
+  if (s_range_in.size() != 2) {
+    return cvmodule->error("Error: pathtube sRange must contain exactly two "
+                           "reals (s_min s_max).\n", COLVARS_INPUT_ERROR);
+  }
+  s_min = s_range_in[0];
+  s_max = s_range_in[1];
+
+  // ---- Envelope ----
+  get_keyval(conf, "zMaxInitial", z_max_initial, z_max_initial);
+  get_keyval(conf, "zMaxMin",     z_max_min,     z_max_min);
+  get_keyval(conf, "zMaxMax",     z_max_max,     z_max_max);
+  get_keyval(conf, "zMaxProfileFile", z_max_profile_file, std::string(""));
+  get_keyval(conf, "outputZMaxProfileFile",
+             output_z_max_profile_file, std::string(""));
+
+  // dF default = 3 kT at target temperature.
+  cvm::real const T_target  = cvmodule->proxy->target_temperature();
+  cvm::real const kT_target = cvmodule->proxy->boltzmann() * T_target;
+  cvm::real const dF_default = 3.0 * kT_target;
+  get_keyval(conf, "zMaxFreeEnergyTarget", z_max_dF_target, dF_default);
+
+  // ---- Adaptation ----
+  get_keyval(conf, "adaptStride",     adapt_stride,      adapt_stride);
+  get_keyval(conf, "adaptStartSteps", adapt_start_steps, adapt_start_steps);
+  get_keyval(conf, "adaptRelaxTime",  adapt_relax_time,  adapt_relax_time);
+
+  // ---- Histogram ----
+  get_keyval(conf, "nZHistBins", n_z_hist_bins, n_z_hist_bins);
+
+  // ---- Sample gating ----
+  get_keyval(conf, "minSamples",  n_min,  n_min);
+  get_keyval(conf, "fullSamples", n_full, n_full);
+
+  // ---- XL ----
+  get_keyval(conf, "xlMass",       xl_mass,        xl_mass);
+  get_keyval(conf, "xlFriction",   xl_friction,    xl_friction);
+  get_keyval(conf, "xlTemp",       xl_temp,        T_target);
+  get_keyval(conf, "xlFEStrength", xl_fe_strength, xl_fe_strength);
+
+  // ---- z_floor ----
+  get_keyval(conf, "zFloorAdaptive",   z_floor_adaptive,   z_floor_adaptive);
+  get_keyval(conf, "zFloorInitial",    z_floor_initial,    z_floor_initial);
+  get_keyval(conf, "zFloorRelaxTime",  z_floor_relax_time, adapt_relax_time);
+  get_keyval(conf, "zFloorProfileFile", z_floor_profile_file, std::string(""));
+  get_keyval(conf, "zFloorPathFile",    z_floor_path_file,    std::string(""));
+  get_keyval(conf, "outputZFloorProfileFile",
+             output_z_floor_profile_file, std::string(""));
+
+  z_floor_active = z_floor_adaptive
+                || !z_floor_profile_file.empty()
+                || !z_floor_path_file.empty()
+                || (z_floor_initial != 0.0);
+
+  // ---- NEW (spec §6) ----
+  get_keyval(conf, "anchored",            anchored,             anchored);
+  get_keyval(conf, "freezeTube",          frozen,               frozen);
+  get_keyval(conf, "jacobianDim",         jacobian_dim,         jacobian_dim);
+  get_keyval(conf, "flatPmfWidenAfter",   flat_pmf_widen_after, flat_pmf_widen_after);
+  get_keyval(conf, "flatPmfWidenFactor",  flat_pmf_widen_factor, flat_pmf_widen_factor);
+  get_keyval(conf, "flatPmfMaxWidens",    flat_pmf_max_widens,  flat_pmf_max_widens);
+
+  // ---- Output ----
+  get_keyval(conf, "outputEnvelope",    output_envelope,     output_envelope);
+  get_keyval(conf, "outputProfileFreq", output_profile_freq, output_profile_freq);
+  get_keyval(conf, "outputProfileFile", output_profile_file,
+             std::string(name + ".profile"));
+  get_keyval(conf, "outputHistory",     output_history,    output_history);
+  get_keyval(conf, "outputEvaluation",  output_evaluation, output_evaluation);
+  get_keyval(conf, "historyFreq",       history_freq,      history_freq);
+  if (output_evaluation && !output_history) {
+    cvmodule->log("Pathtube bias \"" + name + "\": outputEvaluation implies "
+                  "outputHistory; enabling history output.\n");
+    output_history = true;
+  }
+  if (history_freq == 0) history_freq = output_profile_freq;
+  output_history_file = name + ".history";
+  output_eval_file    = name + ".eval";
+
+  // ---- Validation ----
+  if (n_bins < 2)
+    return cvmodule->error("Error: pathtube nBins must be >= 2.\n",
+                           COLVARS_INPUT_ERROR);
+  if (!(s_min < s_max))
+    return cvmodule->error("Error: pathtube sRange must satisfy "
+                           "s_min < s_max.\n", COLVARS_INPUT_ERROR);
+  if (bin_smoothing < 0.5)
+    return cvmodule->error("Error: pathtube binSmoothing must be >= 0.5.\n",
+                           COLVARS_INPUT_ERROR);
+  if (!(z_max_min > 0.0 && z_max_min <= z_max_initial &&
+        z_max_initial <= z_max_max))
+    return cvmodule->error("Error: pathtube requires 0 < zMaxMin <= "
+                           "zMaxInitial <= zMaxMax.\n", COLVARS_INPUT_ERROR);
+  if (force_k < 0.0)
+    return cvmodule->error("Error: pathtube forceConstant must be >= 0.\n",
+                           COLVARS_INPUT_ERROR);
+  if (mode == MODE_PRESCRIBED && z_max_profile_file.empty())
+    return cvmodule->error("Error: pathtube mode=prescribed requires "
+                           "zMaxProfileFile.\n", COLVARS_INPUT_ERROR);
+  if (mode == MODE_ADAPTIVE) {
+    if (z_max_dF_target <= 0.0)
+      return cvmodule->error("Error: pathtube zMaxFreeEnergyTarget must be > 0.\n",
+                             COLVARS_INPUT_ERROR);
+    if (!(n_min < n_full))
+      return cvmodule->error("Error: pathtube requires minSamples < fullSamples.\n",
+                             COLVARS_INPUT_ERROR);
+    if (adapt_stride < 1)
+      return cvmodule->error("Error: pathtube adaptStride must be >= 1.\n",
+                             COLVARS_INPUT_ERROR);
+    if (adapt_relax_time < 1.0)
+      return cvmodule->error("Error: pathtube adaptRelaxTime must be >= 1.\n",
+                             COLVARS_INPUT_ERROR);
+    if (n_z_hist_bins < 4)
+      return cvmodule->error("Error: pathtube nZHistBins must be >= 4.\n",
+                             COLVARS_INPUT_ERROR);
+    if (adapt_method == ADAPT_XL) {
+      if (xl_mass <= 0.0 || xl_friction < 0.0 || xl_temp < 0.0)
+        return cvmodule->error("Error: pathtube xlMass must be > 0; xlFriction "
+                               "and xlTemp must be >= 0.\n", COLVARS_INPUT_ERROR);
+      if (xl_fe_strength < 0.0)
+        return cvmodule->error("Error: pathtube xlFEStrength must be >= 0.\n",
+                               COLVARS_INPUT_ERROR);
+    }
+  }
+  if (z_floor_active) {
+    if (!z_floor_profile_file.empty() && !z_floor_path_file.empty())
+      return cvmodule->error("Error: pathtube cannot use both "
+                             "zFloorProfileFile and zFloorPathFile.\n",
+                             COLVARS_INPUT_ERROR);
+    if (z_floor_relax_time < 1.0)
+      return cvmodule->error("Error: pathtube zFloorRelaxTime must be >= 1.\n",
+                             COLVARS_INPUT_ERROR);
+  }
+  if (jacobian_dim < 0)
+    return cvmodule->error("Error: pathtube jacobianDim must be >= 0.\n",
+                           COLVARS_INPUT_ERROR);
+  if (flat_pmf_widen_after <= 0 ||
+      flat_pmf_widen_factor < 1.0 ||
+      flat_pmf_max_widens < 0)
+    return cvmodule->error("Error: pathtube flatPmf* parameters invalid "
+                           "(flatPmfWidenAfter > 0, flatPmfWidenFactor >= 1, "
+                           "flatPmfMaxWidens >= 0).\n", COLVARS_INPUT_ERROR);
+
+  // ---- Derived ----
+  bin_spacing       = (s_max - s_min) / static_cast<cvm::real>(n_bins);
+  sigma             = bin_smoothing * bin_spacing;
+  z_hist_half_range = 1.5 * z_max_max;
+  z_hist_bin_width  = (2.0 * z_hist_half_range) /
+                       static_cast<cvm::real>(n_z_hist_bins);
+  jacobian_factor   = (3.0 - static_cast<cvm::real>(jacobian_dim)) / 2.0;
+  jacobian_dz_ref   = 0.25 * z_hist_bin_width;
+  kT_phys           = kT_target;
+  xl_kT             = cvmodule->proxy->boltzmann() * xl_temp;
+
+  // ---- Allocate per-bin arrays ----
+  z_max_plus.assign(n_bins, z_max_initial);
+  z_max_minus.assign(n_bins, z_max_initial);
+  z_max_plus_ref.assign(n_bins, z_max_initial);
+  z_max_minus_ref.assign(n_bins, z_max_initial);
+  z_floor_bin.assign(n_bins,     z_floor_active ? z_floor_initial : 0.0);
+  z_floor_ref_bin.assign(n_bins, z_floor_active ? z_floor_initial : 0.0);
+  n_samp.assign(n_bins, 0.0);
+
+  z_max_plus_vel.assign(n_bins, 0.0);
+  z_max_minus_vel.assign(n_bins, 0.0);
+  z_max_plus_force_prev.assign(n_bins, 0.0);
+  z_max_minus_force_prev.assign(n_bins, 0.0);
+  have_prev_xl_force = false;
+
+  if (mode == MODE_ADAPTIVE) {
+    z_hist.assign(n_bins, std::vector<cvm::real>(n_z_hist_bins, 0.0));
+    dz_sum_long.assign(n_bins, 0.0);
+    dz_sq_long.assign(n_bins, 0.0);
+    dz_weight_long.assign(n_bins, 0.0);
+  }
+  dz_sq_window.assign(n_bins, 0.0);
+  dz_weight_window.assign(n_bins, 0.0);
+  wall_hits_window  = 0;
+  total_hits_window = 0;
+
+  // NEW (spec §6): flat-PMF tracking + post-convergence avg envelope.
+  contour_fail_streak.assign(n_bins, 0);
+  flat_pmf_widen_counter.assign(n_bins, 0);
+  z_max_plus_avg.assign(n_bins, z_max_initial);
+  z_max_minus_avg.assign(n_bins, z_max_initial);
+  z_max_avg_weight.assign(n_bins, 0.0);
+
+  z_max_snapshots.clear();
+  history_header_written = false;
+  eval_header_written    = false;
+
+  // ---- Load profiles ----
+  if (!z_max_profile_file.empty()) {
+    if (z_max_asymmetric) {
+      error_code |= load_three_col_profile(z_max_profile_file,
+                                           "zMaxProfileFile",
+                                           z_max_plus_ref, z_max_minus_ref);
+    } else {
+      error_code |= load_two_col_profile(z_max_profile_file,
+                                         "zMaxProfileFile",
+                                         z_max_plus_ref, true);
+      z_max_minus_ref = z_max_plus_ref;
+    }
+    if (error_code != COLVARS_OK) return error_code;
+    z_max_plus  = z_max_plus_ref;
+    z_max_minus = z_max_minus_ref;
+    z_max_plus_avg  = z_max_plus_ref;
+    z_max_minus_avg = z_max_minus_ref;
+  }
+  if (z_floor_active && !z_floor_profile_file.empty()) {
+    error_code |= load_two_col_profile(z_floor_profile_file,
+                                       "zFloorProfileFile",
+                                       z_floor_ref_bin, false);
+    if (error_code != COLVARS_OK) return error_code;
+    z_floor_bin = z_floor_ref_bin;
+  } else if (!z_floor_path_file.empty()) {
+    error_code |= init_z_floor_from_path_file(z_floor_path_file);
+    if (error_code != COLVARS_OK) return error_code;
+  }
+
+  // Mode prescribed => mark all bins fully sampled so the ramp is 1.
+  if (mode == MODE_PRESCRIBED) {
+    std::fill(n_samp.begin(), n_samp.end(), n_full);
+  }
+
+  cvmodule->log("Pathtube bias \"" + name + "\" initialized: mode=" + mode_str +
+                ", adaptMethod=" + method_str +
+                (z_max_asymmetric ? " (asymmetric)" : " (symmetric)") +
+                ", nBins=" + cvm::to_str(n_bins) +
+                ", s in [" + cvm::to_str(s_min) + ", " + cvm::to_str(s_max) +
+                "], dF_target=" + cvm::to_str(z_max_dF_target) + ".\n");
+
+  return error_code;
 }
 
 
@@ -193,9 +483,59 @@ int colvarbias_pathtube::load_two_col_profile(std::string const &fname,
                                               std::vector<cvm::real> &per_bin,
                                               bool require_positive)
 {
-  (void)fname; (void)label; (void)per_bin; (void)require_positive;
-  return cvmodule->error("Error: pathtube profile loader not implemented "
-                         "(stub; phase 2).\n", COLVARS_NOT_IMPLEMENTED);
+  std::istream &is = cvmodule->proxy->input_stream(fname, "pathtube " + label);
+  if (!is) {
+    return cvmodule->error("Error: pathtube cannot open " + label + " \"" +
+                           fname + "\".\n", COLVARS_FILE_ERROR);
+  }
+
+  std::vector<cvm::real> ks, vs;
+  std::string line;
+  while (std::getline(is, line)) {
+    auto const hash = line.find('#');
+    if (hash != std::string::npos) line.erase(hash);
+    std::istringstream ls(line);
+    cvm::real sv = 0.0, vv = 0.0;
+    if (!(ls >> sv >> vv)) continue;
+    ks.push_back(sv);
+    vs.push_back(vv);
+  }
+  cvmodule->proxy->close_input_stream(fname);
+
+  if (ks.size() < 2) {
+    return cvmodule->error("Error: pathtube " + label + " \"" + fname +
+                           "\" must contain at least 2 rows.\n",
+                           COLVARS_INPUT_ERROR);
+  }
+  for (size_t i = 1; i < ks.size(); i++) {
+    if (!(ks[i] > ks[i-1])) {
+      return cvmodule->error("Error: pathtube " + label + " \"" + fname +
+                             "\" must have strictly increasing s values.\n",
+                             COLVARS_INPUT_ERROR);
+    }
+    if (require_positive && (!(vs[i] > 0.0) || !(vs[i-1] > 0.0))) {
+      return cvmodule->error("Error: pathtube " + label + " \"" + fname +
+                             "\" must have positive values.\n",
+                             COLVARS_INPUT_ERROR);
+    }
+  }
+
+  for (size_t j = 0; j < n_bins; j++) {
+    cvm::real const sc = bin_center(j);
+    if (sc <= ks.front())      per_bin[j] = vs.front();
+    else if (sc >= ks.back())  per_bin[j] = vs.back();
+    else {
+      auto it = std::upper_bound(ks.begin(), ks.end(), sc);
+      size_t hi = static_cast<size_t>(it - ks.begin());
+      size_t lo = hi - 1;
+      cvm::real const t = (sc - ks[lo]) / (ks[hi] - ks[lo]);
+      per_bin[j] = (1.0 - t) * vs[lo] + t * vs[hi];
+    }
+  }
+
+  cvmodule->log("Pathtube bias \"" + name + "\" loaded " + label + " from \"" +
+                fname + "\" (" + cvm::to_str(ks.size()) + " rows).\n");
+  return COLVARS_OK;
 }
 
 
@@ -204,9 +544,69 @@ int colvarbias_pathtube::load_three_col_profile(std::string const &fname,
                                                 std::vector<cvm::real> &per_bin_plus,
                                                 std::vector<cvm::real> &per_bin_minus)
 {
-  (void)fname; (void)label; (void)per_bin_plus; (void)per_bin_minus;
-  return cvmodule->error("Error: pathtube profile loader not implemented "
-                         "(stub; phase 2).\n", COLVARS_NOT_IMPLEMENTED);
+  std::istream &is = cvmodule->proxy->input_stream(fname, "pathtube " + label);
+  if (!is) {
+    return cvmodule->error("Error: pathtube cannot open " + label + " \"" +
+                           fname + "\".\n", COLVARS_FILE_ERROR);
+  }
+
+  std::vector<cvm::real> ks, vp, vm;
+  std::string line;
+  while (std::getline(is, line)) {
+    auto const hash = line.find('#');
+    if (hash != std::string::npos) line.erase(hash);
+    std::istringstream ls(line);
+    cvm::real sv = 0.0, vpv = 0.0, vmv = 0.0;
+    if (!(ls >> sv >> vpv >> vmv)) continue;
+    ks.push_back(sv);
+    vp.push_back(vpv);
+    vm.push_back(vmv);
+  }
+  cvmodule->proxy->close_input_stream(fname);
+
+  if (ks.size() < 2) {
+    return cvmodule->error("Error: pathtube " + label + " \"" + fname +
+                           "\" (asymmetric, 3 cols) must contain at least 2 "
+                           "rows.\n", COLVARS_INPUT_ERROR);
+  }
+  if (!(vp[0] > 0.0) || !(vm[0] > 0.0)) {
+    return cvmodule->error("Error: pathtube " + label + " \"" + fname +
+                           "\" must have positive z_max values on both sides.\n",
+                           COLVARS_INPUT_ERROR);
+  }
+  for (size_t i = 1; i < ks.size(); i++) {
+    if (!(ks[i] > ks[i-1]))
+      return cvmodule->error("Error: pathtube " + label + " \"" + fname +
+                             "\" must have strictly increasing s values.\n",
+                             COLVARS_INPUT_ERROR);
+    if (!(vp[i] > 0.0) || !(vm[i] > 0.0))
+      return cvmodule->error("Error: pathtube " + label + " \"" + fname +
+                             "\" must have positive z_max values on both "
+                             "sides.\n", COLVARS_INPUT_ERROR);
+  }
+
+  for (size_t j = 0; j < n_bins; j++) {
+    cvm::real const sc = bin_center(j);
+    if (sc <= ks.front()) {
+      per_bin_plus[j]  = vp.front();
+      per_bin_minus[j] = vm.front();
+    } else if (sc >= ks.back()) {
+      per_bin_plus[j]  = vp.back();
+      per_bin_minus[j] = vm.back();
+    } else {
+      auto it = std::upper_bound(ks.begin(), ks.end(), sc);
+      size_t hi = static_cast<size_t>(it - ks.begin());
+      size_t lo = hi - 1;
+      cvm::real const t = (sc - ks[lo]) / (ks[hi] - ks[lo]);
+      per_bin_plus[j]  = (1.0 - t) * vp[lo] + t * vp[hi];
+      per_bin_minus[j] = (1.0 - t) * vm[lo] + t * vm[hi];
+    }
+  }
+
+  cvmodule->log("Pathtube bias \"" + name + "\" loaded " + label +
+                " (asymmetric) from \"" + fname + "\" (" +
+                cvm::to_str(ks.size()) + " rows).\n");
+  return COLVARS_OK;
 }
 
 
