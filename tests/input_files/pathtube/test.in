@@ -1,0 +1,69 @@
+# Smoke test for colvarbias_pathtube.
+#
+# Two scalar distance colvars (z, s) and a pathtube bias acting on them
+# in (z, s) order. The distances span the typical 4-Angstrom backbone
+# range of the canned da.xyz trajectory, comfortably outside the default
+# z_max envelope so the wall fires and forces are emitted on z. No
+# actual path is used; this is purely a smoke test that the bias
+# instantiates, runs update() without crashing, and produces traj +
+# profile output.
+
+colvarsTrajFrequency 1
+colvarsRestartFrequency 5
+indexFile index.ndx
+
+colvar {
+    name z
+    width 0.5
+    outputAppliedForce on
+    distance {
+        group1 { indexGroup group1 }
+        group2 { indexGroup group2 }
+    }
+}
+
+colvar {
+    name s
+    width 0.05
+    lowerBoundary 0.0
+    upperBoundary 1.0
+    outputAppliedForce on
+    distance {
+        group1 { indexGroup group1 }
+        group2 { indexGroup group3 }
+    }
+}
+
+pathtube {
+    name tube
+    colvars         z s
+    mode            adaptive
+    adaptMethod     contour
+    zMaxAsymmetric  yes
+
+    forceConstant   100.0
+    nBins           10
+    sRange          0.0 1.0
+    binSmoothing    1.0
+
+    zMaxInitial     0.15
+    zMaxMin         0.001
+    zMaxMax         0.4
+
+    zMaxFreeEnergyTarget 0.6
+    adaptStride     2
+    adaptRelaxTime  100
+    nZHistBins      20
+    minSamples      1
+    fullSamples     3
+
+    zFloorAdaptive  no
+    zFloorInitial   0.0
+
+    jacobianDim     2
+    anchored        no
+    freezeTube      no
+
+    outputProfileFile      tube.profile
+    outputProfileFreq      5
+}
