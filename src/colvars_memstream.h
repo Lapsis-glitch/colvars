@@ -192,7 +192,7 @@ template <typename T> void cvm::memory_stream::write_vector(std::vector<T> const
   size_t const new_data_size = sizeof(size_t) + sizeof(T) * vector_length;
   if (expand_output_buffer(new_data_size)) {
     std::memcpy(output_location(), &vector_length, sizeof(size_t));
-    incr_write_pos(sizeof(T));
+    incr_write_pos(sizeof(size_t));
     std::memcpy(output_location(), t.data(), t.size() * sizeof(T));
     incr_write_pos(t.size() * sizeof(T));
   }
