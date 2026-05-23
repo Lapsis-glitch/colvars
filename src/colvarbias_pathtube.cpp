@@ -515,7 +515,87 @@ int colvarbias_pathtube::update()
       }
     }
   }
-  // XL adaptation (every step, no stride gate) lands in P5.
+
+  // XL adaptation runs every step (no adapt_stride gate, no
+  // adapt_start_steps gate) when adaptMethod=xl. Spec §5.
+  if (mode == MODE_ADAPTIVE && adapt_method == ADAPT_XL) {
+    cvm::real const dt    = cvmodule->dt();
+    cvm::real const inv_M = (xl_mass > 0.0) ? (1.0 / xl_mass) : 0.0;
+    cvm::real const c1    = std::exp(-xl_friction * dt);
+    cvm::real const c2    = std::sqrt((xl_kT * inv_M) *
+                                      std::max(cvm::real(0.0),
+                                               1.0 - c1 * c1));
+
+    // Assemble F_now per active bin per side. The wall back-action
+    // Fwall_zp[a] / Fwall_zm[a] was set in step 4 above; at most one
+    // of the two is non-zero per step.
+    std::vector<cvm::real> F_plus_now(ja.size(), 0.0);
+    std::vector<cvm::real> F_minus_now(ja.size(), 0.0);
+    for (size_t a = 0; a < ja.size(); a++) {
+      size_t const j = ja[a];
+      cvm::real F_p_fe = 0.0, F_m_fe = 0.0;
+      compute_xl_fe_force(j, F_p_fe, F_m_fe);
+      if (z_max_asymmetric) {
+        F_plus_now[a]  = Fwall_zp[a] + r[a] * F_p_fe;
+        F_minus_now[a] = Fwall_zm[a] + r[a] * F_m_fe;
+      } else {
+        // Symmetric: both walls' back-action drives a single DoF.
+        F_plus_now[a]  = Fwall_zp[a] + Fwall_zm[a] + r[a] * F_p_fe;
+        F_minus_now[a] = F_plus_now[a];
+      }
+    }
+
+    // BAOAB propagate the per-bin DoFs (only if we have F_prev from
+    // the previous step to use in the leading half-V kick).
+    if (have_prev_xl_force && step > 0) {
+      for (size_t a = 0; a < ja.size(); a++) {
+        size_t const j = ja[a];
+
+        // +z_max side
+        {
+          cvm::real x = z_max_plus[j];
+          cvm::real v = z_max_plus_vel[j];
+          cvm::real const F_prev = z_max_plus_force_prev[j];
+          v += 0.5 * dt * F_prev * inv_M;
+          x += 0.5 * dt * v;
+          v  = c1 * v + c2 * cvmodule->rand_gaussian();
+          x += 0.5 * dt * v;
+          v += 0.5 * dt * F_plus_now[a] * inv_M;
+          if (x < z_max_min) { x = z_max_min; v = 0.0; }
+          if (x > z_max_max) { x = z_max_max; v = 0.0; }
+          z_max_plus[j]     = x;
+          z_max_plus_vel[j] = v;
+        }
+
+        // -z_max side: independent in asymmetric mode; mirror in symmetric.
+        if (z_max_asymmetric) {
+          cvm::real x = z_max_minus[j];
+          cvm::real v = z_max_minus_vel[j];
+          cvm::real const F_prev = z_max_minus_force_prev[j];
+          v += 0.5 * dt * F_prev * inv_M;
+          x += 0.5 * dt * v;
+          v  = c1 * v + c2 * cvmodule->rand_gaussian();
+          x += 0.5 * dt * v;
+          v += 0.5 * dt * F_minus_now[a] * inv_M;
+          if (x < z_max_min) { x = z_max_min; v = 0.0; }
+          if (x > z_max_max) { x = z_max_max; v = 0.0; }
+          z_max_minus[j]     = x;
+          z_max_minus_vel[j] = v;
+        } else {
+          z_max_minus[j]     = z_max_plus[j];
+          z_max_minus_vel[j] = z_max_plus_vel[j];
+        }
+      }
+    }
+
+    // Store F_now as F_prev for the next step's leading kick.
+    for (size_t a = 0; a < ja.size(); a++) {
+      size_t const j = ja[a];
+      z_max_plus_force_prev[j]  = F_plus_now[a];
+      z_max_minus_force_prev[j] = F_minus_now[a];
+    }
+    have_prev_xl_force = true;
+  }
 
   if (adapt_window_open && z_floor_adaptive) {
     for (size_t j = 0; j < n_bins; j++) {
@@ -767,9 +847,34 @@ void colvarbias_pathtube::compute_xl_fe_force(size_t j,
                                               cvm::real &F_plus_fe,
                                               cvm::real &F_minus_fe)
 {
-  (void)j;
   F_plus_fe  = 0.0;
   F_minus_fe = 0.0;
+  if (j >= z_hist.size() || z_hist[j].empty()) return;
+
+  std::vector<cvm::real> const &H = z_hist[j];
+  cvm::real H_max = H[0];
+  for (size_t k = 1; k < H.size(); k++) if (H[k] > H_max) H_max = H[k];
+  if (!(H_max > 0.0)) return;
+  cvm::real const H_floor = 1.0e-6 * H_max;
+
+  // F_hat(dz) for the current bin's histogram.
+  auto F_hat_at_dz = [&](cvm::real dz_val) -> cvm::real {
+    long const k = z_bin_of(dz_val);
+    if (k < 0) return std::numeric_limits<cvm::real>::infinity();
+    cvm::real const Hk    = std::max(H[static_cast<size_t>(k)], H_floor);
+    cvm::real const F_raw = -kT_phys * std::log(Hk / H_max);
+    if (jacobian_dim <= 0) return F_raw;
+    return F_raw - jacobian_shift(j, dz_val);
+  };
+
+  cvm::real const F_at_plus  = F_hat_at_dz(+z_max_plus[j]);
+  cvm::real const F_at_minus = F_hat_at_dz(-z_max_minus[j]);
+  if (std::isfinite(F_at_plus)) {
+    F_plus_fe = -xl_fe_strength * (F_at_plus - z_max_dF_target);
+  }
+  if (std::isfinite(F_at_minus)) {
+    F_minus_fe = -xl_fe_strength * (F_at_minus - z_max_dF_target);
+  }
 }
 
 
