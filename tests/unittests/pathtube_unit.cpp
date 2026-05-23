@@ -414,13 +414,6 @@ int test_zfloor_relax(pathtube_test &b)
 }
 
 
-#if 0
-// State round-trip via in-process memstream is currently deferred —
-// the subclass + direct-construction approach interacts poorly with
-// the colvarbias auto-cleanup chain on destruction (SEGFAULT). State
-// I/O is exercised end-to-end by the P8 smoke test, which produces
-// a valid state file with all 4 keyed blocks. A proper round-trip
-// test will use the engine's input-state path via run_colvars_test.
 int test_state_roundtrip(colvarmodule *cvmod)
 {
   pathtube_test a(cvmod, "tube_a");
@@ -463,9 +456,13 @@ int test_state_roundtrip(colvarmodule *cvmod)
     std::cerr << "write_state_data returned bad memstream\n";
     return 1;
   }
-
   if (!b.read_state_data(buf)) {
-    std::cerr << "read_state_data returned bad memstream\n";
+    std::cerr << "read_state_data returned bad memstream; tellg="
+              << buf.tellg() << " state=" << buf.rdstate() << "\n";
+    return 1;
+  }
+  if (buf.tellg() != buf.length()) {
+    std::cerr << "post-read tellg=" << buf.tellg() << " != length=" << buf.length() << "\n";
     return 1;
   }
 
@@ -501,7 +498,6 @@ int test_state_roundtrip(colvarmodule *cvmod)
   if (!b.have_prev_xl_force) { std::cerr << "have_prev_xl_force should be true after read\n"; fails++; }
   return fails;
 }
-#endif
 
 } // anonymous namespace
 
@@ -522,7 +518,8 @@ int main(int /*argc*/, char const * /*argv*/[])
   fails += test_find_contour_anchored(b);          std::cout << "find_contour_anchored:" << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
   fails += test_jacobian_shift(b);                 std::cout << "jacobian_shift:     " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
   fails += test_widen_detector(b);                 std::cout << "widen_detector:     " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
-  fails += test_zfloor_relax(b);                   std::cout << "zfloor_relax:       " << (fails > prev ? "FAIL" : "ok") << "\n";
+  fails += test_zfloor_relax(b);                   std::cout << "zfloor_relax:       " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
+  fails += test_state_roundtrip(cvmodule);         std::cout << "state_roundtrip:    " << (fails > prev ? "FAIL" : "ok") << "\n";
 
   // proxy intentionally not deleted — leaking on test exit avoids the
   // colvarbias destructor chain trying to reference a partly-torn-down
