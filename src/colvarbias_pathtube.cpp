@@ -679,21 +679,207 @@ std::ostream &colvarbias_pathtube::write_traj(std::ostream &os)
 
 std::string const colvarbias_pathtube::get_state_params() const
 {
-  return std::string();
+  std::ostringstream os;
+  os << colvarbias::get_state_params();
+  os << "    mode " << ((mode == MODE_PRESCRIBED) ? "prescribed" : "adaptive") << "\n";
+  os << "    zMaxAsymmetric " << (z_max_asymmetric ? "yes" : "no") << "\n";
+  os << "    nBins " << n_bins << "\n";
+  os << "    sRange " << std::setprecision(17) << s_min << " "
+                      << std::setprecision(17) << s_max << "\n";
+  // NEW (spec §6) — flagged so a state from a flag-enabled run can't
+  // be silently loaded into a flag-disabled run.
+  os << "    anchored "          << (anchored ? "yes" : "no") << "\n";
+  os << "    freezeTube "        << (frozen   ? "yes" : "no") << "\n";
+  os << "    jacobianDim "       << jacobian_dim          << "\n";
+  os << "    flatPmfWidenAfter " << flat_pmf_widen_after  << "\n";
+  os << "    flatPmfWidenFactor " << std::setprecision(17)
+                                  << flat_pmf_widen_factor << "\n";
+  os << "    flatPmfMaxWidens " << flat_pmf_max_widens   << "\n";
+  return os.str();
 }
 
 
 int colvarbias_pathtube::set_state_params(std::string const &conf)
 {
-  // Silence unused-parameter warning until P8 implements the body.
-  (void)conf;
-  return COLVARS_OK;
+  int error_code = colvarbias::set_state_params(conf);
+
+  // ---- Mode consistency ----
+  std::string mode_in;
+  bool const have_mode = colvarparse::get_keyval(conf, "mode", mode_in,
+                                                 std::string(""),
+                                                 colvarparse::parse_silent);
+  if (have_mode) {
+    if (mode_in != "prescribed" && mode_in != "adaptive") {
+      return cvmodule->error("Error: pathtube state has unknown mode=\"" +
+                             mode_in + "\".\n", COLVARS_INPUT_ERROR);
+    }
+    mode_t const state_mode = (mode_in == "prescribed") ? MODE_PRESCRIBED
+                                                        : MODE_ADAPTIVE;
+    if (state_mode != mode) {
+      return cvmodule->error("Error: pathtube state mode=\"" + mode_in +
+                             "\" mismatches current mode=\"" +
+                             std::string(mode == MODE_PRESCRIBED ? "prescribed"
+                                                                 : "adaptive") +
+                             "\".\n", COLVARS_INPUT_ERROR);
+    }
+  }
+
+  // ---- Asymmetric flag ----
+  bool z_asym_in = z_max_asymmetric;
+  bool const have_asym = colvarparse::get_keyval(conf, "zMaxAsymmetric",
+                                                  z_asym_in,
+                                                  z_max_asymmetric,
+                                                  colvarparse::parse_silent);
+  if (have_asym && (z_asym_in != z_max_asymmetric)) {
+    return cvmodule->error("Error: pathtube state zMaxAsymmetric=" +
+                           cvm::to_str(z_asym_in) +
+                           " mismatches current=" +
+                           cvm::to_str(z_max_asymmetric) + ".\n",
+                           COLVARS_INPUT_ERROR);
+  }
+
+  // ---- nBins ----
+  size_t bins_in = n_bins;
+  colvarparse::get_keyval(conf, "nBins", bins_in, n_bins,
+                          colvarparse::parse_silent);
+  if (bins_in != n_bins)
+    return cvmodule->error("Error: pathtube state nBins=" +
+                           cvm::to_str(bins_in) + " mismatches current=" +
+                           cvm::to_str(n_bins) + ".\n", COLVARS_INPUT_ERROR);
+
+  // ---- sRange ----
+  std::vector<cvm::real> range_in;
+  colvarparse::get_keyval(conf, "sRange", range_in,
+                          std::vector<cvm::real>(),
+                          colvarparse::parse_silent);
+  if (range_in.size() == 2) {
+    cvm::real const tol = 1.0e-9 * (std::fabs(s_max - s_min) + 1.0);
+    if (std::fabs(range_in[0] - s_min) > tol ||
+        std::fabs(range_in[1] - s_max) > tol)
+      return cvmodule->error("Error: pathtube state sRange [" +
+                             cvm::to_str(range_in[0]) + ", " +
+                             cvm::to_str(range_in[1]) +
+                             "] mismatches current [" + cvm::to_str(s_min) +
+                             ", " + cvm::to_str(s_max) + "].\n",
+                             COLVARS_INPUT_ERROR);
+  }
+
+  // ---- NEW flags (warn on mismatch; do NOT auto-override so the user
+  //      sees a clear error rather than a silently changed bias) ----
+  bool anchored_in = anchored;
+  if (colvarparse::get_keyval(conf, "anchored", anchored_in, anchored,
+                              colvarparse::parse_silent)
+      && anchored_in != anchored) {
+    return cvmodule->error("Error: pathtube state anchored=" +
+                           cvm::to_str(anchored_in) +
+                           " mismatches current=" + cvm::to_str(anchored) +
+                           ".\n", COLVARS_INPUT_ERROR);
+  }
+  int jacobian_in = jacobian_dim;
+  if (colvarparse::get_keyval(conf, "jacobianDim", jacobian_in, jacobian_dim,
+                              colvarparse::parse_silent)
+      && jacobian_in != jacobian_dim) {
+    return cvmodule->error("Error: pathtube state jacobianDim=" +
+                           cvm::to_str(jacobian_in) +
+                           " mismatches current=" +
+                           cvm::to_str(jacobian_dim) + ".\n",
+                           COLVARS_INPUT_ERROR);
+  }
+  // freezeTube, flatPmf* are read but not enforced — they can change
+  // across restarts without invalidating prior accumulated state.
+
+  return error_code;
 }
 
 
 template <typename OST>
 OST &colvarbias_pathtube::write_state_data_template_(OST &os)
 {
+  // ---- Block 1: envelope (current + reference) + sample count ----
+  write_state_data_key(os, "pathtube_envelope");
+  for (size_t j = 0; j < n_bins; j++) {
+    os << z_max_plus[j]      << " " << z_max_minus[j]     << " "
+       << z_max_plus_ref[j]  << " " << z_max_minus_ref[j] << " "
+       << z_floor_bin[j]     << " " << z_floor_ref_bin[j] << " "
+       << n_samp[j]          << "\n";
+  }
+
+  // ---- Block 2: XL Langevin state (vel + force_prev for both sides) ----
+  write_state_data_key(os, "pathtube_xlforce");
+  for (size_t j = 0; j < n_bins; j++) {
+    os << z_max_plus_vel[j]         << " " << z_max_minus_vel[j]        << " "
+       << z_max_plus_force_prev[j]  << " " << z_max_minus_force_prev[j] << "\n";
+  }
+
+  // ---- Block 3: dz histogram + running moments + window moments ----
+  write_state_data_key(os, "pathtube_zhist");
+  if (mode == MODE_ADAPTIVE) {
+    os << n_z_hist_bins << " " << wall_hits_window << " "
+       << total_hits_window << "\n";
+    for (size_t j = 0; j < n_bins; j++) {
+      for (size_t k = 0; k < n_z_hist_bins; k++) {
+        os << z_hist[j][k] << ((k + 1 == n_z_hist_bins) ? "\n" : " ");
+      }
+    }
+    for (size_t j = 0; j < n_bins; j++) {
+      os << dz_sum_long[j]      << " " << dz_sq_long[j]     << " "
+         << dz_weight_long[j]   << " " << dz_sq_window[j]   << " "
+         << dz_weight_window[j] << "\n";
+    }
+  } else {
+    os << "0 " << wall_hits_window << " " << total_hits_window << "\n";
+    // No per-bin moments in prescribed mode (none allocated).
+    for (size_t j = 0; j < n_bins; j++) {
+      os << dz_sq_window[j]   << " " << dz_weight_window[j] << "\n";
+    }
+  }
+
+  // ---- Block 4 (NEW spec §6): widen counters + post-conv avgs ----
+  write_state_data_key(os, "pathtube_avg");
+  for (size_t j = 0; j < n_bins; j++) {
+    os << static_cast<long>(contour_fail_streak[j])    << " "
+       << static_cast<long>(flat_pmf_widen_counter[j]) << " "
+       << z_max_plus_avg[j]                            << " "
+       << z_max_minus_avg[j]                           << " "
+       << z_max_avg_weight[j]                          << "\n";
+  }
+
+  return os;
+}
+
+
+// Memstream specialization — same blocks, native vector serialization.
+template <>
+cvm::memory_stream &
+colvarbias_pathtube::write_state_data_template_<cvm::memory_stream>(
+  cvm::memory_stream &os)
+{
+  write_state_data_key(os, "pathtube_envelope");
+  os << z_max_plus << z_max_minus
+     << z_max_plus_ref << z_max_minus_ref
+     << z_floor_bin << z_floor_ref_bin
+     << n_samp;
+
+  write_state_data_key(os, "pathtube_xlforce");
+  os << z_max_plus_vel << z_max_minus_vel
+     << z_max_plus_force_prev << z_max_minus_force_prev;
+
+  write_state_data_key(os, "pathtube_zhist");
+  if (mode == MODE_ADAPTIVE) {
+    os << static_cast<size_t>(n_z_hist_bins)
+       << wall_hits_window << total_hits_window;
+    for (size_t j = 0; j < n_bins; j++) os << z_hist[j];
+    os << dz_sum_long << dz_sq_long << dz_weight_long
+       << dz_sq_window << dz_weight_window;
+  } else {
+    os << static_cast<size_t>(0)
+       << wall_hits_window << total_hits_window;
+    os << dz_sq_window << dz_weight_window;
+  }
+
+  write_state_data_key(os, "pathtube_avg");
+  os << contour_fail_streak << flat_pmf_widen_counter
+     << z_max_plus_avg << z_max_minus_avg << z_max_avg_weight;
   return os;
 }
 
@@ -701,12 +887,154 @@ OST &colvarbias_pathtube::write_state_data_template_(OST &os)
 template <typename IST>
 IST &colvarbias_pathtube::read_state_data_template_(IST &is)
 {
+  // ---- Block 1: envelope ----
+  if (!read_state_data_key(is, "pathtube_envelope")) return is;
+  for (size_t j = 0; j < n_bins; j++) {
+    if (!(is >> z_max_plus[j] >> z_max_minus[j]
+             >> z_max_plus_ref[j] >> z_max_minus_ref[j]
+             >> z_floor_bin[j] >> z_floor_ref_bin[j]
+             >> n_samp[j])) {
+      cvmodule->error("Error: pathtube failed to read envelope state for "
+                      "bin " + cvm::to_str(j) + ".\n", COLVARS_INPUT_ERROR);
+      return is;
+    }
+  }
+
+  // ---- Block 2: XL state ----
+  if (!read_state_data_key(is, "pathtube_xlforce")) return is;
+  for (size_t j = 0; j < n_bins; j++) {
+    if (!(is >> z_max_plus_vel[j]        >> z_max_minus_vel[j]
+             >> z_max_plus_force_prev[j] >> z_max_minus_force_prev[j])) {
+      cvmodule->error("Error: pathtube failed to read XL state for bin " +
+                      cvm::to_str(j) + ".\n", COLVARS_INPUT_ERROR);
+      return is;
+    }
+  }
+  // Spec §9.2: treat the loaded *_force_prev as the previous-step force.
+  have_prev_xl_force = true;
+
+  // ---- Block 3: histogram + moments ----
+  if (!read_state_data_key(is, "pathtube_zhist")) return is;
+  size_t nzhist_in   = 0;
+  size_t wall_hits_in = 0, total_hits_in = 0;
+  if (!(is >> nzhist_in >> wall_hits_in >> total_hits_in)) return is;
+  wall_hits_window  = wall_hits_in;
+  total_hits_window = total_hits_in;
+  if (nzhist_in == 0) {
+    // State written in prescribed mode: only window moments follow.
+    for (size_t j = 0; j < n_bins; j++) {
+      if (!(is >> dz_sq_window[j] >> dz_weight_window[j])) return is;
+    }
+  } else {
+    if (nzhist_in != n_z_hist_bins) {
+      cvmodule->error("Error: pathtube state nZHistBins=" +
+                      cvm::to_str(nzhist_in) + " mismatches current=" +
+                      cvm::to_str(n_z_hist_bins) + ".\n", COLVARS_INPUT_ERROR);
+      return is;
+    }
+    if (mode == MODE_ADAPTIVE) {
+      for (size_t j = 0; j < n_bins; j++) {
+        for (size_t k = 0; k < n_z_hist_bins; k++) {
+          if (!(is >> z_hist[j][k])) {
+            cvmodule->error("Error: pathtube failed to read histogram for "
+                            "bin " + cvm::to_str(j) + ".\n",
+                            COLVARS_INPUT_ERROR);
+            return is;
+          }
+        }
+      }
+      for (size_t j = 0; j < n_bins; j++) {
+        if (!(is >> dz_sum_long[j] >> dz_sq_long[j] >> dz_weight_long[j]
+                 >> dz_sq_window[j] >> dz_weight_window[j])) {
+          cvmodule->error("Error: pathtube failed to read running moments "
+                          "for bin " + cvm::to_str(j) + ".\n",
+                          COLVARS_INPUT_ERROR);
+          return is;
+        }
+      }
+    } else {
+      // State was adaptive but current is prescribed: skip histogram &
+      // long moments harmlessly.
+      cvm::real tmp;
+      for (size_t j = 0; j < n_bins; j++)
+        for (size_t k = 0; k < n_z_hist_bins; k++) is >> tmp;
+      cvm::real a, b, c, d, e;
+      for (size_t j = 0; j < n_bins; j++) is >> a >> b >> c >> d >> e;
+    }
+  }
+
+  // ---- Block 4 (NEW): widen counters + avgs ----
+  if (!read_state_data_key(is, "pathtube_avg")) return is;
+  for (size_t j = 0; j < n_bins; j++) {
+    long streak_in = 0, widen_in = 0;
+    if (!(is >> streak_in >> widen_in
+             >> z_max_plus_avg[j] >> z_max_minus_avg[j]
+             >> z_max_avg_weight[j])) {
+      cvmodule->error("Error: pathtube failed to read avg-block state for "
+                      "bin " + cvm::to_str(j) + ".\n", COLVARS_INPUT_ERROR);
+      return is;
+    }
+    contour_fail_streak[j]    = static_cast<int32_t>(streak_in);
+    flat_pmf_widen_counter[j] = static_cast<int32_t>(widen_in);
+  }
+  return is;
+}
+
+
+template <>
+cvm::memory_stream &
+colvarbias_pathtube::read_state_data_template_<cvm::memory_stream>(
+  cvm::memory_stream &is)
+{
+  if (!read_state_data_key(is, "pathtube_envelope")) return is;
+  is >> z_max_plus >> z_max_minus
+     >> z_max_plus_ref >> z_max_minus_ref
+     >> z_floor_bin >> z_floor_ref_bin
+     >> n_samp;
+  if (z_max_plus.size() != n_bins) {
+    cvmodule->error("Error: pathtube envelope size mismatch.\n",
+                    COLVARS_INPUT_ERROR);
+    return is;
+  }
+
+  if (!read_state_data_key(is, "pathtube_xlforce")) return is;
+  is >> z_max_plus_vel >> z_max_minus_vel
+     >> z_max_plus_force_prev >> z_max_minus_force_prev;
+  have_prev_xl_force = true;
+
+  if (!read_state_data_key(is, "pathtube_zhist")) return is;
+  size_t nzhist_in = 0;
+  is >> nzhist_in >> wall_hits_window >> total_hits_window;
+  if (nzhist_in == 0) {
+    is >> dz_sq_window >> dz_weight_window;
+  } else {
+    if (nzhist_in != n_z_hist_bins) {
+      cvmodule->error("Error: pathtube state nZHistBins mismatch.\n",
+                      COLVARS_INPUT_ERROR);
+      return is;
+    }
+    if (mode == MODE_ADAPTIVE) {
+      for (size_t j = 0; j < n_bins; j++) is >> z_hist[j];
+      is >> dz_sum_long >> dz_sq_long >> dz_weight_long
+         >> dz_sq_window >> dz_weight_window;
+    } else {
+      std::vector<cvm::real> tmp;
+      for (size_t j = 0; j < n_bins; j++) is >> tmp;
+      is >> tmp >> tmp >> tmp >> tmp >> tmp;
+    }
+  }
+
+  if (!read_state_data_key(is, "pathtube_avg")) return is;
+  is >> contour_fail_streak >> flat_pmf_widen_counter
+     >> z_max_plus_avg >> z_max_minus_avg >> z_max_avg_weight;
   return is;
 }
 
 
 std::ostream &colvarbias_pathtube::write_state_data(std::ostream &os)
 {
+  os.setf(std::ios::scientific, std::ios::floatfield);
+  os.precision(17);
   return write_state_data_template_<std::ostream>(os);
 }
 
