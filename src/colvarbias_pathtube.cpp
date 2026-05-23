@@ -341,6 +341,15 @@ int colvarbias_pathtube::init(std::string const &conf)
                 ", nBins=" + cvm::to_str(n_bins) +
                 ", s in [" + cvm::to_str(s_min) + ", " + cvm::to_str(s_max) +
                 "], dF_target=" + cvm::to_str(z_max_dF_target) + ".\n");
+  if (frozen || anchored || jacobian_dim > 0) {
+    cvmodule->log("  pathtube NEW flags:" +
+                  std::string(frozen ? " freezeTube" : "") +
+                  std::string(anchored ? " anchored" : "") +
+                  (jacobian_dim > 0
+                    ? " jacobianDim=" + cvm::to_str(jacobian_dim)
+                    : std::string()) +
+                  ".\n");
+  }
 
   return error_code;
 }
@@ -493,14 +502,20 @@ int colvarbias_pathtube::update()
     }
   }
 
-  // 8. Cache for traj output.
+  // 8. Cache for traj output (done unconditionally so freezeTube
+  //    still produces meaningful traj rows).
   last_z_max_plus  = Zp_s;
   last_z_max_minus = Zm_s;
   last_z_floor     = Zf_s;
   last_dz          = dz;
   last_wall_active = wall_active_now;
 
-  // 9. Adapt branches. freezeTube short-circuit lands in P6.
+  // [NEW spec §6.3] freezeTube short-circuit: skip every adaptation
+  // path. Walls remain active, accumulators still ran above; only
+  // envelope mutation is suppressed.
+  if (frozen) return COLVARS_OK;
+
+  // 9. Adapt branches.
   cvm::step_number const step = cvmodule->step_absolute();
   bool const adapt_window_open =
        (mode == MODE_ADAPTIVE)
