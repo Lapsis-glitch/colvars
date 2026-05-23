@@ -500,9 +500,30 @@ int colvarbias_pathtube::update()
   last_dz          = dz;
   last_wall_active = wall_active_now;
 
-  // Adapt branches (P4 contour, P5 XL, z_floor) land in later phases.
-  // For now the wall is fully functional with whatever envelope state
-  // init() set up (typically the prescribed/initial value).
+  // 9. Adapt branches. freezeTube short-circuit lands in P6.
+  cvm::step_number const step = cvmodule->step_absolute();
+  bool const adapt_window_open =
+       (mode == MODE_ADAPTIVE)
+    && (step > 0)
+    && (step >= adapt_start_steps)
+    && ((adapt_stride > 0) ? (step % adapt_stride == 0) : false);
+
+  if (adapt_window_open && adapt_method == ADAPT_CONTOUR) {
+    for (size_t j = 0; j < n_bins; j++) {
+      if (dz_weight_long[j] >= n_min) {
+        adapt_contour_bin(j);
+      }
+    }
+  }
+  // XL adaptation (every step, no stride gate) lands in P5.
+
+  if (adapt_window_open && z_floor_adaptive) {
+    for (size_t j = 0; j < n_bins; j++) {
+      if (dz_weight_long[j] >= n_min) {
+        update_z_floor_bin(j);
+      }
+    }
+  }
 
   return COLVARS_OK;
 }
@@ -592,26 +613,154 @@ cvm::real colvarbias_pathtube::ramp(cvm::real Nj) const
 }
 
 
+cvm::real colvarbias_pathtube::jacobian_shift(size_t j, cvm::real dz_val) const
+{
+  if (jacobian_dim <= 0 || jacobian_factor == 0.0) return 0.0;
+  if (j >= z_hist.size())                          return 0.0;
+
+  std::vector<cvm::real> const &H = z_hist[j];
+  if (H.empty()) return 0.0;
+  size_t k_peak = 0;
+  cvm::real H_peak = H[0];
+  for (size_t k = 1; k < H.size(); k++) {
+    if (H[k] > H_peak) { H_peak = H[k]; k_peak = k; }
+  }
+  cvm::real const peak_center = z_bin_center(k_peak);
+  cvm::real const half_w      = 0.5 * z_hist_bin_width;
+  cvm::real dz_ref;
+  if (std::fabs(peak_center) < half_w) {
+    dz_ref = jacobian_dz_ref;
+  } else {
+    dz_ref = std::max(std::fabs(peak_center), jacobian_dz_ref);
+  }
+  cvm::real const dz_abs = std::max(std::fabs(dz_val), jacobian_dz_ref);
+  return jacobian_factor * kT_phys * std::log(dz_abs / dz_ref);
+}
+
+
 bool colvarbias_pathtube::find_contour_side(std::vector<cvm::real> const &H,
                                             cvm::real beta,
                                             int side,
                                             size_t j,
                                             cvm::real &z_contour) const
 {
-  (void)H; (void)beta; (void)side; (void)j;
   z_contour = 0.0;
+  if (H.empty()) return false;
+  cvm::real H_max = H[0];
+  size_t    k_argmax = 0;
+  for (size_t k = 1; k < H.size(); k++) {
+    if (H[k] > H_max) { H_max = H[k]; k_argmax = k; }
+  }
+  if (!(H_max > 0.0)) return false;
+  cvm::real const H_floor = 1.0e-6 * H_max;
+  cvm::real const kT      = (beta > 0.0) ? (1.0 / beta) : kT_phys;
+
+  long const k_anchor = z_bin_of(0.0);
+  bool const have_anchor = (anchored && k_anchor >= 0 &&
+                            k_anchor < static_cast<long>(H.size()));
+
+  // Reference height for F_hat.
+  cvm::real H_ref;
+  if (have_anchor) {
+    H_ref = std::max(H[static_cast<size_t>(k_anchor)], H_floor);
+  } else {
+    H_ref = H_max;
+  }
+
+  long const k_start = have_anchor ? k_anchor : static_cast<long>(k_argmax);
+  int const  step    = (side > 0) ? +1 : -1;
+  long const N       = static_cast<long>(H.size());
+
+  // Inline F_hat(k) per Python: kT * ln(H_ref / H[k]) - jacobian_shift(j, dz(k)).
+  auto F_hat_at = [&](long k) -> cvm::real {
+    cvm::real const Hk = std::max(H[static_cast<size_t>(k)], H_floor);
+    cvm::real const F_raw = -kT * std::log(Hk / H_ref);
+    if (j == static_cast<size_t>(-1) || jacobian_dim <= 0) return F_raw;
+    return F_raw - jacobian_shift(j, z_bin_center(static_cast<size_t>(k)));
+  };
+
+  cvm::real F_prev = 0.0;
+  long k_prev = k_start;
+  long k      = k_start + step;
+  while (k >= 0 && k < N) {
+    cvm::real const Fk = F_hat_at(k);
+    bool const hit = anchored ? (std::fabs(Fk) >= z_max_dF_target)
+                              : (Fk          >= z_max_dF_target);
+    if (hit) {
+      cvm::real const target = anchored
+        ? ((Fk > 0.0) ? z_max_dF_target : -z_max_dF_target)
+        : z_max_dF_target;
+      cvm::real const denom = Fk - F_prev;
+      cvm::real t = (std::fabs(denom) > 0.0)
+                     ? (target - F_prev) / denom
+                     : 0.5;
+      if (t < 0.0) t = 0.0;
+      if (t > 1.0) t = 1.0;
+      cvm::real const k_cross = static_cast<cvm::real>(k_prev)
+                              + t * static_cast<cvm::real>(step);
+      z_contour = -z_hist_half_range + (k_cross + 0.5) * z_hist_bin_width;
+      return true;
+    }
+    F_prev = Fk;
+    k_prev = k;
+    k += step;
+  }
   return false;
 }
 
 
-cvm::real colvarbias_pathtube::jacobian_shift(size_t j, cvm::real dz_val) const
+void colvarbias_pathtube::adapt_contour_bin(size_t j)
 {
-  (void)j; (void)dz_val;
-  return 0.0;
+  cvm::real const lam     = std::min(cvm::real(1.0),
+                                     static_cast<cvm::real>(adapt_stride)
+                                      / adapt_relax_time);
+  cvm::real const W_long  = dz_weight_long[j];
+  cvm::real mean_dz = 0.0;
+  cvm::real var_dz  = 0.0;
+  if (W_long > 0.0) {
+    mean_dz = dz_sum_long[j] / W_long;
+    var_dz  = std::max(cvm::real(0.0),
+                       dz_sq_long[j] / W_long - mean_dz * mean_dz);
+  }
+  cvm::real const sigma_dz  = std::sqrt(var_dz);
+  cvm::real const gauss_half = (kT_phys > 0.0)
+    ? sigma_dz * std::sqrt(2.0 * z_max_dF_target / kT_phys)
+    : sigma_dz;
+
+  cvm::real const beta = (kT_phys > 0.0) ? (1.0 / kT_phys) : 0.0;
+  cvm::real z_plus_raw  = 0.0;
+  cvm::real z_minus_raw = 0.0;
+  bool const have_plus  = find_contour_side(z_hist[j], beta, +1, j, z_plus_raw);
+  bool const have_minus = find_contour_side(z_hist[j], beta, -1, j, z_minus_raw);
+
+  bool const flat_side = (!have_plus) && (!have_minus);
+  cvm::real const z_plus  = have_plus  ? z_plus_raw  : (mean_dz + gauss_half);
+  cvm::real const z_minus = have_minus ? z_minus_raw : (mean_dz - gauss_half);
+
+  cvm::real tgt_plus  = std::max(z_max_min, std::min(z_max_max,  z_plus));
+  cvm::real tgt_minus = std::max(z_max_min, std::min(z_max_max, -z_minus));
+  if (!z_max_asymmetric) {
+    cvm::real const tgt = 0.5 * (tgt_plus + tgt_minus);
+    tgt_plus  = tgt;
+    tgt_minus = tgt;
+  }
+  z_max_plus[j]  += lam * (tgt_plus  - z_max_plus[j]);
+  z_max_minus[j] += lam * (tgt_minus - z_max_minus[j]);
+
+  // NEW (spec §6.4): flat-PMF widen detector.
+  if (flat_side) {
+    contour_fail_streak[j] += 1;
+    if (contour_fail_streak[j] >= flat_pmf_widen_after &&
+        flat_pmf_widen_counter[j] < flat_pmf_max_widens) {
+      z_max_plus[j]  = std::min(z_max_max, z_max_plus[j]  * flat_pmf_widen_factor);
+      z_max_minus[j] = std::min(z_max_max, z_max_minus[j] * flat_pmf_widen_factor);
+      flat_pmf_widen_counter[j] += 1;
+      contour_fail_streak[j] = 0;
+    }
+  } else {
+    contour_fail_streak[j] = 0;
+  }
 }
-
-
-void colvarbias_pathtube::adapt_contour_bin(size_t j) { (void)j; }
 
 
 void colvarbias_pathtube::compute_xl_fe_force(size_t j,
@@ -624,7 +773,25 @@ void colvarbias_pathtube::compute_xl_fe_force(size_t j,
 }
 
 
-void colvarbias_pathtube::update_z_floor_bin(size_t j) { (void)j; }
+void colvarbias_pathtube::update_z_floor_bin(size_t j)
+{
+  cvm::real const W = dz_weight_long[j];
+  if (!(W > 0.0)) return;
+  cvm::real const lam = std::min(cvm::real(1.0),
+                                 static_cast<cvm::real>(adapt_stride)
+                                  / z_floor_relax_time);
+  cvm::real const mean_dz = dz_sum_long[j] / W;
+  z_floor_bin[j] += lam * mean_dz;
+
+  // Past samples were measured against the *old* floor; clear them so
+  // the next contour adaptation and the next z_floor step both see
+  // only post-floor-change data.
+  dz_sum_long[j]    = 0.0;
+  dz_sq_long[j]     = 0.0;
+  dz_weight_long[j] = 0.0;
+  std::fill(z_hist[j].begin(), z_hist[j].end(), 0.0);
+  // n_samp[j] is NOT reset — it tracks bin occupancy, not histogram fill.
+}
 
 
 int colvarbias_pathtube::write_profile_file() { return COLVARS_OK; }
