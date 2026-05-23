@@ -25,22 +25,364 @@
 //   P8: state I/O
 
 #include <algorithm>
+#include <cctype>
 #include <cmath>
 #include <iomanip>
 #include <istream>
 #include <limits>
+#include <memory>
 #include <ostream>
 #include <sstream>
 #include <string>
 #include <vector>
 
 #include "colvar.h"
+#include "colvar_arithmeticpath.h"
 #include "colvarbias_pathtube.h"
+#include "colvarcomp.h"
 #include "colvarmodule.h"
 #include "colvarparse.h"
 #include "colvarproxy.h"
 #include "colvars_memstream.h"
 #include "colvarvalue.h"
+
+
+namespace {
+
+// Helper that exposes get_key_string_value publicly so we can pull the
+// raw component block (aspathCV { ... }) out of a colvar's config text.
+class pathtube_parse_helper : public colvarparse {
+public:
+  pathtube_parse_helper(colvarmodule *cvmodule_in)
+    : colvarparse(cvmodule_in) {}
+  using colvarparse::get_key_string_value;
+};
+
+
+std::string trim_left_copy(std::string const &line)
+{
+  size_t const pos = line.find_first_not_of(" \t\r\n");
+  if (pos == std::string::npos) return std::string();
+  return line.substr(pos);
+}
+
+
+bool line_starts_with_keyword(std::string const &line, char const *keyword)
+{
+  std::string const trimmed = trim_left_copy(line);
+  std::string const key(keyword);
+  if (trimmed.size() < key.size()) return false;
+  if (trimmed.compare(0, key.size(), key) != 0) return false;
+  return (trimmed.size() == key.size()) ||
+         std::isspace(static_cast<unsigned char>(trimmed[key.size()]));
+}
+
+
+// Inject pathFile into the raw component config (replacing any existing).
+std::string replace_path_file_keyword(std::string const &component_conf,
+                                      std::string const &path_file)
+{
+  std::istringstream is(component_conf);
+  std::ostringstream os;
+  std::string line;
+  while (std::getline(is, line)) {
+    if (line_starts_with_keyword(line, "pathFile")) continue;
+    os << line << "\n";
+  }
+  os << "pathFile " << path_file << "\n";
+  return os.str();
+}
+
+
+// Abstract evaluator interface. Concrete subclasses below handle the
+// aspath/azpath (arithmetic) and gspath/gzpath (geometric) families.
+class pathtube_path_evaluator {
+public:
+  virtual ~pathtube_path_evaluator() {}
+  virtual int init_component(std::string const &component_conf,
+                             std::string const &path_file) = 0;
+  virtual int evaluate_reference_frames(std::vector<cvm::real> &values,
+                                        colvarmodule *cvmodule) = 0;
+};
+
+
+struct pathtube_arithmetic_base
+  : public ArithmeticPathCV::ArithmeticPathBase<cvm::real> {
+  cvm::real get_lambda() const { return lambda; }
+};
+
+
+template <typename path_type>
+class pathtube_arithmetic_path_evaluator : public path_type,
+                                           public pathtube_path_evaluator {
+public:
+  int init_component(std::string const &component_conf,
+                     std::string const &path_file)
+  {
+    std::string const conf = replace_path_file_keyword(component_conf, path_file);
+    int error_code = path_type::init(conf);
+    if (error_code != COLVARS_OK) return error_code;
+    lambda_value = -1.0;
+    this->get_keyval(conf, "lambda", lambda_value, lambda_value);
+    weights.assign(this->cv.size(), 1.0);
+    this->get_keyval(conf, "weights", weights, weights);
+    return COLVARS_OK;
+  }
+
+  int evaluate_reference_frames(std::vector<cvm::real> &values,
+                                colvarmodule *cvmodule_in) override
+  {
+    if (this->ref_cv.size() < 2) {
+      return cvm::error_static("Error: pathtube path-based z_floor "
+                               "initialization requires at least 2 "
+                               "path images.\n", COLVARS_INPUT_ERROR);
+    }
+    values.clear();
+    values.reserve(this->ref_cv.size());
+    for (size_t i = 0; i < this->ref_cv.size(); ++i) {
+      values.push_back(evaluate_frame(this->ref_cv[i], cvmodule_in));
+    }
+    return COLVARS_OK;
+  }
+
+private:
+  cvm::real lambda_value = -1.0;
+  std::vector<cvm::real> weights;
+
+  cvm::real evaluate_frame(std::vector<colvarvalue> const &frame_values,
+                           colvarmodule *cvmodule_in)
+  {
+    pathtube_arithmetic_base path;
+    path.initialize(this->cv.size(), this->total_reference_frames,
+                    lambda_value, weights, cvmodule_in);
+    if (path.get_lambda() < 0.0) {
+      std::vector<cvm::real> rmsd_between_refs(
+        this->total_reference_frames - 1, 0.0);
+      this->computeDistanceBetweenReferenceFrames(rmsd_between_refs);
+      path.reComputeLambda(rmsd_between_refs);
+    }
+
+    std::vector<std::vector<colvarvalue>> frame_element_distances(
+      this->total_reference_frames,
+      std::vector<colvarvalue>(this->cv.size(),
+                               colvarvalue(colvarvalue::Type::type_notset)));
+
+    for (size_t i_frame = 0; i_frame < this->ref_cv.size(); ++i_frame) {
+      for (size_t i_cv = 0; i_cv < this->cv.size(); ++i_cv) {
+        colvarvalue const ref_cv_value(this->ref_cv[i_frame][i_cv]);
+        colvarvalue const current_cv_value(frame_values[i_cv]);
+        if (current_cv_value.type() == colvarvalue::type_scalar) {
+          frame_element_distances[i_frame][i_cv] =
+            0.5 * this->cv[i_cv]->dist2_lgrad(
+              this->cv[i_cv]->sup_coeff *
+                (cvm::pow(current_cv_value.real_value, this->cv[i_cv]->sup_np)),
+              ref_cv_value.real_value);
+        } else {
+          frame_element_distances[i_frame][i_cv] =
+            0.5 * this->cv[i_cv]->dist2_lgrad(
+              this->cv[i_cv]->sup_coeff * current_cv_value,
+              ref_cv_value);
+        }
+      }
+    }
+
+    cvm::real value = 0.0;
+    this->path_value(path, frame_element_distances, value);
+    return value;
+  }
+
+  static void path_value(pathtube_arithmetic_base &path,
+                         std::vector<std::vector<colvarvalue>> const &frame_element_distances,
+                         cvm::real &value);
+};
+
+
+template <>
+void pathtube_arithmetic_path_evaluator<colvar::aspathCV>::path_value(
+  pathtube_arithmetic_base &path,
+  std::vector<std::vector<colvarvalue>> const &frame_element_distances,
+  cvm::real &value)
+{
+  path.computeValue(frame_element_distances, &value, NULL);
+}
+
+
+template <>
+void pathtube_arithmetic_path_evaluator<colvar::azpathCV>::path_value(
+  pathtube_arithmetic_base &path,
+  std::vector<std::vector<colvarvalue>> const &frame_element_distances,
+  cvm::real &value)
+{
+  path.computeValue(frame_element_distances, NULL, &value);
+}
+
+
+template <typename path_type, bool return_s>
+class pathtube_geometric_path_evaluator : public path_type,
+                                          public pathtube_path_evaluator {
+public:
+  int init_component(std::string const &component_conf,
+                     std::string const &path_file)
+  {
+    return path_type::init(replace_path_file_keyword(component_conf, path_file));
+  }
+
+  int evaluate_reference_frames(std::vector<cvm::real> &values,
+                                colvarmodule * /* cvmodule_in */) override
+  {
+    if (this->ref_cv.size() < 2) {
+      return cvm::error_static("Error: pathtube path-based z_floor "
+                               "initialization requires at least 2 "
+                               "path images.\n", COLVARS_INPUT_ERROR);
+    }
+    values.clear();
+    values.reserve(this->ref_cv.size());
+    for (size_t i = 0; i < this->ref_cv.size(); ++i) {
+      values.push_back(evaluate_frame(this->ref_cv[i]));
+    }
+    return COLVARS_OK;
+  }
+
+private:
+  void compute_distances(std::vector<colvarvalue> const &frame_values,
+                         std::vector<cvm::real> &result) const
+  {
+    for (size_t i_frame = 0; i_frame < this->ref_cv.size(); ++i_frame) {
+      cvm::real rmsd_i = 0.0;
+      for (size_t i_cv = 0; i_cv < this->cv.size(); ++i_cv) {
+        colvarvalue const ref_cv_value(this->ref_cv[i_frame][i_cv]);
+        colvarvalue const current_cv_value(frame_values[i_cv]);
+        if (current_cv_value.type() == colvarvalue::type_scalar) {
+          rmsd_i += this->cv[i_cv]->dist2(
+            this->cv[i_cv]->sup_coeff *
+              (cvm::pow(current_cv_value.real_value, this->cv[i_cv]->sup_np)),
+            ref_cv_value.real_value);
+        } else {
+          rmsd_i += this->cv[i_cv]->dist2(
+            this->cv[i_cv]->sup_coeff * current_cv_value,
+            ref_cv_value);
+        }
+      }
+      rmsd_i /= cvm::real(this->cv.size());
+      result[i_frame] = cvm::sqrt(rmsd_i);
+    }
+  }
+
+  cvm::real evaluate_frame(std::vector<colvarvalue> const &frame_values)
+  {
+    compute_distances(frame_values, this->frame_distances);
+    this->determineClosestFrames();
+
+    for (size_t i_cv = 0; i_cv < this->cv.size(); ++i_cv) {
+      colvarvalue const f1_ref_cv_i_value(this->ref_cv[this->min_frame_index_1][i_cv]);
+      colvarvalue const f2_ref_cv_i_value(this->ref_cv[this->min_frame_index_2][i_cv]);
+      colvarvalue const current_cv_value(frame_values[i_cv]);
+      if (current_cv_value.type() == colvarvalue::type_scalar) {
+        this->v1[i_cv] = f1_ref_cv_i_value.real_value -
+                         this->cv[i_cv]->sup_coeff *
+                           (cvm::pow(current_cv_value.real_value,
+                                     this->cv[i_cv]->sup_np));
+        this->v2[i_cv] = this->cv[i_cv]->sup_coeff *
+                           (cvm::pow(current_cv_value.real_value,
+                                     this->cv[i_cv]->sup_np)) -
+                         f2_ref_cv_i_value.real_value;
+      } else {
+        this->v1[i_cv] = f1_ref_cv_i_value -
+                         this->cv[i_cv]->sup_coeff * current_cv_value;
+        this->v2[i_cv] = this->cv[i_cv]->sup_coeff * current_cv_value -
+                         f2_ref_cv_i_value;
+      }
+      this->cv[i_cv]->wrap(this->v1[i_cv]);
+      this->cv[i_cv]->wrap(this->v2[i_cv]);
+      if (!return_s) {
+        this->v4[i_cv] = f1_ref_cv_i_value - f2_ref_cv_i_value;
+        this->cv[i_cv]->wrap(this->v4[i_cv]);
+      }
+    }
+
+    if (this->min_frame_index_3 < 0 || this->min_frame_index_3 > this->M) {
+      for (size_t i_cv = 0; i_cv < this->cv.size(); ++i_cv) {
+        this->v3[i_cv] = this->ref_cv[this->min_frame_index_1][i_cv] -
+                         this->ref_cv[this->min_frame_index_2][i_cv];
+        this->cv[i_cv]->wrap(this->v3[i_cv]);
+      }
+    } else {
+      for (size_t i_cv = 0; i_cv < this->cv.size(); ++i_cv) {
+        this->v3[i_cv] = this->ref_cv[this->min_frame_index_3][i_cv] -
+                         this->ref_cv[this->min_frame_index_1][i_cv];
+        this->cv[i_cv]->wrap(this->v3[i_cv]);
+      }
+    }
+
+    this->v1v1 = cvm::real();
+    this->v2v2 = cvm::real();
+    this->v3v3 = cvm::real();
+    this->v1v3 = cvm::real();
+    if (!return_s) {
+      this->v1v4 = cvm::real();
+      this->v4v4 = cvm::real();
+    }
+    for (size_t i_elem = 0; i_elem < this->v1.size(); ++i_elem) {
+      this->v1v1 += this->v1[i_elem] * this->v1[i_elem];
+      this->v2v2 += this->v2[i_elem] * this->v2[i_elem];
+      this->v3v3 += this->v3[i_elem] * this->v3[i_elem];
+      this->v1v3 += this->v1[i_elem] * this->v3[i_elem];
+      if (!return_s) {
+        this->v1v4 += this->v1[i_elem] * this->v4[i_elem];
+        this->v4v4 += this->v4[i_elem] * this->v4[i_elem];
+      }
+    }
+
+    this->f = (cvm::sqrt(this->v1v3 * this->v1v3 -
+                         this->v3v3 * (this->v1v1 - this->v2v2)) -
+               this->v1v3) / this->v3v3;
+    if (return_s) {
+      return this->m / this->M +
+             static_cast<double>(this->sign) *
+               ((this->f - 1.0) / (2.0 * this->M));
+    }
+
+    this->dx = 0.5 * (this->f - 1.0);
+    this->zz = this->v1v1 + 2.0 * this->dx * this->v1v4 +
+               this->dx * this->dx * this->v4v4;
+    if (this->use_z_square) {
+      return this->zz;
+    }
+    return cvm::sqrt(cvm::fabs(this->zz));
+  }
+};
+
+
+// Factory: probe the colvar's config for any of the supported path
+// component keywords and return an appropriately-typed evaluator. The
+// returned evaluator is already initialized with the path images.
+std::unique_ptr<pathtube_path_evaluator>
+make_path_evaluator(colvar *cv, std::string const &path_file,
+                    colvarmodule *cvmodule_in)
+{
+  pathtube_parse_helper parser(cvmodule_in);
+  std::string component_conf;
+  std::unique_ptr<pathtube_path_evaluator> evaluator;
+
+  if (parser.get_key_string_value(cv->get_config(), "azpathCV", component_conf)) {
+    evaluator.reset(new pathtube_arithmetic_path_evaluator<colvar::azpathCV>());
+  } else if (parser.get_key_string_value(cv->get_config(), "aspathCV", component_conf)) {
+    evaluator.reset(new pathtube_arithmetic_path_evaluator<colvar::aspathCV>());
+  } else if (parser.get_key_string_value(cv->get_config(), "gzpathCV", component_conf)) {
+    evaluator.reset(new pathtube_geometric_path_evaluator<colvar::gzpathCV, false>());
+  } else if (parser.get_key_string_value(cv->get_config(), "gspathCV", component_conf)) {
+    evaluator.reset(new pathtube_geometric_path_evaluator<colvar::gspathCV, true>());
+  } else {
+    return std::unique_ptr<pathtube_path_evaluator>();
+  }
+
+  if (evaluator->init_component(component_conf, path_file) != COLVARS_OK) {
+    return std::unique_ptr<pathtube_path_evaluator>();
+  }
+  return evaluator;
+}
+
+} // anonymous namespace
 
 
 colvarbias_pathtube::colvarbias_pathtube(colvarmodule *cvmodule_in,
@@ -1490,10 +1832,81 @@ int colvarbias_pathtube::load_three_col_profile(std::string const &fname,
 
 int colvarbias_pathtube::init_z_floor_from_path_file(std::string const &fname)
 {
-  (void)fname;
-  return cvmodule->error("Error: pathtube path-file z_floor seed not "
-                         "implemented (stub; phase 2).\n",
-                         COLVARS_NOT_IMPLEMENTED);
+  // Build a path evaluator for each of (z, s). Both colvars must use one
+  // of aspathCV / azpathCV / gspathCV / gzpathCV so we can replay the
+  // reference path frames through their own value-computation logic.
+  std::unique_ptr<pathtube_path_evaluator> z_eval =
+    make_path_evaluator(colvars[0], fname, cvmodule);
+  if (!z_eval) {
+    return cvmodule->error("Error: pathtube zFloorPathFile requires the "
+                           "first colvar (z) to be defined by aspathCV, "
+                           "azpathCV, gspathCV, or gzpathCV.\n",
+                           COLVARS_INPUT_ERROR);
+  }
+  std::unique_ptr<pathtube_path_evaluator> s_eval =
+    make_path_evaluator(colvars[1], fname, cvmodule);
+  if (!s_eval) {
+    return cvmodule->error("Error: pathtube zFloorPathFile requires the "
+                           "second colvar (s) to be defined by aspathCV, "
+                           "azpathCV, gspathCV, or gzpathCV.\n",
+                           COLVARS_INPUT_ERROR);
+  }
+
+  std::vector<cvm::real> z_values, s_values;
+  int error_code = z_eval->evaluate_reference_frames(z_values, cvmodule);
+  if (error_code != COLVARS_OK) return error_code;
+  error_code = s_eval->evaluate_reference_frames(s_values, cvmodule);
+  if (error_code != COLVARS_OK) return error_code;
+
+  if (z_values.size() != s_values.size()) {
+    return cvmodule->error("Error: pathtube zFloorPathFile \"" + fname +
+                           "\" produced different numbers of z and s "
+                           "samples.\n", COLVARS_INPUT_ERROR);
+  }
+  if (s_values.size() < 2) {
+    return cvmodule->error("Error: pathtube zFloorPathFile \"" + fname +
+                           "\" must yield at least 2 path samples.\n",
+                           COLVARS_INPUT_ERROR);
+  }
+
+  std::vector<size_t> order(s_values.size(), 0);
+  for (size_t i = 0; i < order.size(); ++i) order[i] = i;
+  std::sort(order.begin(), order.end(),
+            [&](size_t lhs, size_t rhs) { return s_values[lhs] < s_values[rhs]; });
+
+  std::vector<cvm::real> s_sorted, z_sorted;
+  s_sorted.reserve(order.size());
+  z_sorted.reserve(order.size());
+  for (size_t idx : order) {
+    if (!s_sorted.empty() && !(s_values[idx] > s_sorted.back())) {
+      return cvmodule->error("Error: pathtube zFloorPathFile \"" + fname +
+                             "\" produced non-increasing s values.\n",
+                             COLVARS_INPUT_ERROR);
+    }
+    s_sorted.push_back(s_values[idx]);
+    z_sorted.push_back(z_values[idx]);
+  }
+
+  for (size_t j = 0; j < n_bins; ++j) {
+    cvm::real const sc = bin_center(j);
+    if (sc <= s_sorted.front()) {
+      z_floor_ref_bin[j] = z_sorted.front();
+    } else if (sc >= s_sorted.back()) {
+      z_floor_ref_bin[j] = z_sorted.back();
+    } else {
+      auto it = std::upper_bound(s_sorted.begin(), s_sorted.end(), sc);
+      size_t hi = static_cast<size_t>(it - s_sorted.begin());
+      size_t lo = hi - 1;
+      cvm::real const t = (sc - s_sorted[lo]) / (s_sorted[hi] - s_sorted[lo]);
+      z_floor_ref_bin[j] = (1.0 - t) * z_sorted[lo] + t * z_sorted[hi];
+    }
+  }
+  z_floor_bin = z_floor_ref_bin;
+
+  cvmodule->log("Pathtube bias \"" + name + "\" initialized z_floor from "
+                "zFloorPathFile \"" + fname + "\" (" +
+                cvm::to_str(s_sorted.size()) + " samples).\n");
+  return COLVARS_OK;
 }
 
 
