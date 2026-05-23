@@ -350,9 +350,160 @@ int colvarbias_pathtube::init(std::string const &conf)
 
 int colvarbias_pathtube::update()
 {
-  // PHASE 3 will compute kernel weights, walls, histogram, forces.
-  // The base class default is fine for a no-op bias: bias_energy = 0,
-  // colvar_forces left at their zero-initialized state.
+  // 1. Pull (z, s_raw) and clip s.
+  cvm::real const z     = colvars[0]->value().real_value;
+  cvm::real const s_raw = colvars[1]->value().real_value;
+  cvm::real const s     = std::max(s_min, std::min(s_max, s_raw));
+  bool const s_in_range = (s_raw >= s_min) && (s_raw <= s_max);
+
+  // 2. Active s-bins via Gaussian kernel (cutoff at 4*sigma).
+  cvm::real const cutoff = 4.0 * sigma;
+  std::vector<size_t>    ja;
+  std::vector<cvm::real> u, du;
+  ja.reserve(n_bins);
+  u.reserve(n_bins);
+  du.reserve(n_bins);
+  cvm::real const inv_sigma2 = (sigma > 0.0) ? (1.0 / (sigma * sigma)) : 0.0;
+  for (size_t j = 0; j < n_bins; j++) {
+    cvm::real const ds = s - bin_center(j);
+    if (std::fabs(ds) >= cutoff) continue;
+    cvm::real const uj  = std::exp(-0.5 * ds * ds * inv_sigma2);
+    cvm::real const duj = -ds * inv_sigma2 * uj;
+    ja.push_back(j);
+    u.push_back(uj);
+    du.push_back(duj);
+  }
+  // Python parity: if no bin is within cutoff, widen to all bins.
+  if (ja.empty()) {
+    ja.clear(); u.clear(); du.clear();
+    for (size_t j = 0; j < n_bins; j++) {
+      cvm::real const ds = s - bin_center(j);
+      cvm::real const uj  = std::exp(-0.5 * ds * ds * inv_sigma2);
+      cvm::real const duj = -ds * inv_sigma2 * uj;
+      ja.push_back(j);
+      u.push_back(uj);
+      du.push_back(duj);
+    }
+  }
+  cvm::real Z = 0.0, dZ_ds = 0.0;
+  for (size_t a = 0; a < ja.size(); a++) {
+    Z     += u[a];
+    dZ_ds += du[a];
+  }
+  if (!(Z > 0.0)) {
+    // Numerically impossible (Gaussian > 0 always); guard for safety.
+    return cvmodule->error("Error: pathtube \"" + name + "\" — kernel "
+                           "normalization Z = 0; check sigma / sRange.\n",
+                           COLVARS_ERROR);
+  }
+  std::vector<cvm::real> W(ja.size()), dW(ja.size());
+  cvm::real const inv_Z  = 1.0 / Z;
+  cvm::real const inv_Z2 = inv_Z * inv_Z;
+  for (size_t a = 0; a < ja.size(); a++) {
+    W[a]  = u[a] * inv_Z;
+    dW[a] = (du[a] * Z - u[a] * dZ_ds) * inv_Z2;
+  }
+
+  // 3. Ramped envelope per active bin; smoothed values + s-derivatives.
+  std::vector<cvm::real> r(ja.size());
+  cvm::real Zp_s = 0.0, Zp_p = 0.0;
+  cvm::real Zm_s = 0.0, Zm_p = 0.0;
+  cvm::real Zf_s = 0.0, Zf_p = 0.0;
+  for (size_t a = 0; a < ja.size(); a++) {
+    size_t const j = ja[a];
+    r[a] = ramp(n_samp[j]);
+    cvm::real const zp_eff = z_max_plus_ref[j]
+                            + r[a] * (z_max_plus[j]  - z_max_plus_ref[j]);
+    cvm::real const zm_eff = z_max_minus_ref[j]
+                            + r[a] * (z_max_minus[j] - z_max_minus_ref[j]);
+    cvm::real const zf_eff = z_floor_ref_bin[j]
+                            + r[a] * (z_floor_bin[j] - z_floor_ref_bin[j]);
+    Zp_s += W[a]  * zp_eff;
+    Zp_p += dW[a] * zp_eff;
+    Zm_s += W[a]  * zm_eff;
+    Zm_p += dW[a] * zm_eff;
+    Zf_s += W[a]  * zf_eff;
+    Zf_p += dW[a] * zf_eff;
+  }
+  if (Zp_s < z_max_min) Zp_s = z_max_min;
+  if (Zm_s < z_max_min) Zm_s = z_max_min;
+
+  // 4. Wall force.
+  cvm::real const dz = z - Zf_s;
+  cvm::real U = 0.0;
+  cvm::real Fz = 0.0, Fs = 0.0;
+  std::vector<cvm::real> Fwall_zp(ja.size(), 0.0);
+  std::vector<cvm::real> Fwall_zm(ja.size(), 0.0);
+  bool wall_active_now = false;
+  if (dz > Zp_s) {
+    cvm::real const ex = dz - Zp_s;
+    U  = 0.5 * force_k * ex * ex;
+    Fz = -force_k * ex;
+    if (s_in_range) Fs = +force_k * ex * (Zf_p + Zp_p);
+    for (size_t a = 0; a < ja.size(); a++) {
+      Fwall_zp[a] = +force_k * ex * W[a] * r[a];
+    }
+    wall_active_now = true;
+  } else if (dz < -Zm_s) {
+    cvm::real const ex = -dz - Zm_s;       // positive
+    U  = 0.5 * force_k * ex * ex;
+    Fz = +force_k * ex;
+    if (s_in_range) Fs = +force_k * ex * (Zm_p - Zf_p);
+    for (size_t a = 0; a < ja.size(); a++) {
+      Fwall_zm[a] = +force_k * ex * W[a] * r[a];
+    }
+    wall_active_now = true;
+  }
+
+  // 5. Emit forces + energy.
+  bias_energy                 = U;
+  colvar_forces[0].real_value = Fz;
+  colvar_forces[1].real_value = Fs;
+
+  // 6. Histogram + dz moments + n_samp + window accumulators.
+  if (mode == MODE_ADAPTIVE && can_accumulate_data()) {
+    long const k_dz = z_bin_of(dz);
+    for (size_t a = 0; a < ja.size(); a++) {
+      size_t const j = ja[a];
+      cvm::real const Wj = W[a];
+      if (k_dz >= 0) {
+        z_hist[j][static_cast<size_t>(k_dz)] += Wj;
+      }
+      dz_sum_long[j]       += Wj * dz;
+      dz_sq_long[j]        += Wj * dz * dz;
+      dz_weight_long[j]    += Wj;
+      dz_sq_window[j]      += Wj * dz * dz;
+      dz_weight_window[j]  += Wj;
+      n_samp[j]            += Wj;
+    }
+    total_hits_window += 1;
+    if (wall_active_now) wall_hits_window += 1;
+
+    // 7. Post-convergence z_max_*_avg smoothing (output-only).
+    for (size_t a = 0; a < ja.size(); a++) {
+      size_t const j = ja[a];
+      if (n_samp[j] >= n_full) {
+        cvm::real const w_old = z_max_avg_weight[j];
+        cvm::real const Wj    = W[a];
+        cvm::real const w_new = w_old + Wj;
+        z_max_plus_avg[j]  = (z_max_plus_avg[j]  * w_old + Wj * z_max_plus[j])  / w_new;
+        z_max_minus_avg[j] = (z_max_minus_avg[j] * w_old + Wj * z_max_minus[j]) / w_new;
+        z_max_avg_weight[j] = w_new;
+      }
+    }
+  }
+
+  // 8. Cache for traj output.
+  last_z_max_plus  = Zp_s;
+  last_z_max_minus = Zm_s;
+  last_z_floor     = Zf_s;
+  last_dz          = dz;
+  last_wall_active = wall_active_now;
+
+  // Adapt branches (P4 contour, P5 XL, z_floor) land in later phases.
+  // For now the wall is fully functional with whatever envelope state
+  // init() set up (typically the prescribed/initial value).
+
   return COLVARS_OK;
 }
 
@@ -435,8 +586,9 @@ cvm::memory_stream &colvarbias_pathtube::read_state_data(cvm::memory_stream &is)
 
 cvm::real colvarbias_pathtube::ramp(cvm::real Nj) const
 {
-  (void)Nj;
-  return 0.0;
+  if (Nj < n_min)  return 0.0;
+  if (Nj < n_full) return (Nj - n_min) / (n_full - n_min);
+  return 1.0;
 }
 
 
