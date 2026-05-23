@@ -1,0 +1,74 @@
+# Smoke test for colvarbias_pathtube with freezeTube=yes.
+#
+# Same setup as the pathtube test but with `freezeTube yes`. The
+# wall fires every frame (z is far above zMaxMax); the adapt
+# scheduler (adaptStride 2) would normally mutate z_max_+ / z_max_-
+# at steps 2 and 4. With freezeTube=yes the early-return after
+# the histogram + avg update suppresses all envelope mutation —
+# the traj's z_max+_tube / z_max-_tube columns must read exactly
+# zMaxInitial=0.15 at every frame.
+#
+# This is the §11.1 "freezeTube=true for 1000 steps with active walls
+# -> envelope unchanged" check, scaled to the canned 5-frame
+# trajectory and enforced by spiff comparison against the AutoDiff/
+# reference (envelope columns are flat throughout).
+
+colvarsTrajFrequency 1
+colvarsRestartFrequency 5
+indexFile index.ndx
+
+colvar {
+    name z
+    width 0.5
+    outputAppliedForce on
+    distance {
+        group1 { indexGroup group1 }
+        group2 { indexGroup group2 }
+    }
+}
+
+colvar {
+    name s
+    width 0.05
+    lowerBoundary 0.0
+    upperBoundary 1.0
+    outputAppliedForce on
+    distance {
+        group1 { indexGroup group1 }
+        group2 { indexGroup group3 }
+    }
+}
+
+pathtube {
+    name tube
+    colvars         z s
+    mode            adaptive
+    adaptMethod     contour
+    zMaxAsymmetric  yes
+
+    forceConstant   100.0
+    nBins           10
+    sRange          0.0 1.0
+    binSmoothing    1.0
+
+    zMaxInitial     0.15
+    zMaxMin         0.001
+    zMaxMax         0.4
+
+    zMaxFreeEnergyTarget 0.6
+    adaptStride     2
+    adaptRelaxTime  100
+    nZHistBins      20
+    minSamples      1
+    fullSamples     3
+
+    zFloorAdaptive  no
+    zFloorInitial   0.0
+
+    jacobianDim     2
+    anchored        no
+    freezeTube      yes
+
+    outputProfileFile      tube.profile
+    outputProfileFreq      5
+}
