@@ -26,6 +26,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iomanip>
 #include <istream>
 #include <limits>
 #include <ostream>
@@ -628,18 +629,48 @@ int colvarbias_pathtube::update()
 
 int colvarbias_pathtube::write_output_files()
 {
-  return COLVARS_OK;
+  int err = COLVARS_OK;
+  if (output_envelope &&
+      (output_profile_freq > 0
+       || !output_z_max_profile_file.empty()
+       || !output_z_floor_profile_file.empty()
+       || !output_profile_file.empty())) {
+    err |= write_profile_file();
+  }
+  return err;
 }
 
 
 std::ostream &colvarbias_pathtube::write_traj_label(std::ostream &os)
 {
+  size_t const w = cvmodule->cv_width;
+  if (w >= 8) {
+    os << " "  << cvmodule->wrap_string("z_max+_" + name, w);
+    os << " "  << cvmodule->wrap_string("z_max-_" + name, w);
+    os << " "  << cvmodule->wrap_string("z_floor_" + name, w);
+    os << " "  << cvmodule->wrap_string("dz_"     + name, w);
+    os << " "  << cvmodule->wrap_string("wall_"   + name, w);
+  } else {
+    os << " "  << std::setw(w) << ("zmp_" + name);
+    os << " "  << std::setw(w) << ("zmm_" + name);
+    os << " "  << std::setw(w) << ("zfl_" + name);
+    os << " "  << std::setw(w) << ("dz_"  + name);
+    os << " "  << std::setw(w) << ("wl_"  + name);
+  }
   return os;
 }
 
 
 std::ostream &colvarbias_pathtube::write_traj(std::ostream &os)
 {
+  size_t const w = cvmodule->cv_width;
+  size_t const p = cvmodule->cv_prec;
+  os << " " << std::setprecision(p) << std::setw(w) << last_z_max_plus
+     << " " << std::setprecision(p) << std::setw(w) << last_z_max_minus
+     << " " << std::setprecision(p) << std::setw(w) << last_z_floor
+     << " " << std::setprecision(p) << std::setw(w) << last_dz
+     << " " << std::setprecision(p) << std::setw(w)
+            << (last_wall_active ? 1.0 : 0.0);
   return os;
 }
 
@@ -914,7 +945,87 @@ void colvarbias_pathtube::update_z_floor_bin(size_t j)
 }
 
 
-int colvarbias_pathtube::write_profile_file() { return COLVARS_OK; }
+int colvarbias_pathtube::write_profile_file()
+{
+  if (output_profile_file.empty()) return COLVARS_OK;
+
+  std::ostream &os = cvmodule->proxy->output_stream(output_profile_file,
+                                                    "pathtube profile file");
+  if (!os) {
+    return cvmodule->error("Error: pathtube cannot open outputProfileFile \"" +
+                           output_profile_file + "\".\n", COLVARS_FILE_ERROR);
+  }
+  os.setf(std::ios::scientific, std::ios::floatfield);
+  os << "# step "    << cvmodule->step_absolute() << "\n";
+  os << "# columns:  i  s_center  Nsamp  z_max_plus  z_max_minus  z_floor"
+        "  z_max_plus_avg  z_max_minus_avg\n";
+  for (size_t j = 0; j < n_bins; j++) {
+    os << j << " "
+       << std::setprecision(8)  << bin_center(j)        << " "
+       << std::setprecision(8)  << n_samp[j]            << " "
+       << std::setprecision(17) << z_max_plus[j]        << " "
+       << std::setprecision(17) << z_max_minus[j]       << " "
+       << std::setprecision(17) << z_floor_bin[j]       << " "
+       << std::setprecision(17) << z_max_plus_avg[j]    << " "
+       << std::setprecision(17) << z_max_minus_avg[j]   << "\n";
+  }
+  cvmodule->proxy->flush_output_stream(output_profile_file);
+  cvmodule->proxy->close_output_stream(output_profile_file);
+
+  // Reusable z_max profile (loadable later via zMaxProfileFile in
+  // mode=prescribed). Format matches load_three_col_profile when
+  // asymmetric, load_two_col_profile when symmetric.
+  if (!output_z_max_profile_file.empty()) {
+    std::ostream &os2 = cvmodule->proxy->output_stream(
+      output_z_max_profile_file, "pathtube zMax dump");
+    if (!os2)
+      return cvmodule->error("Error: pathtube cannot open "
+                             "outputZMaxProfileFile \"" +
+                             output_z_max_profile_file + "\".\n",
+                             COLVARS_FILE_ERROR);
+    os2.setf(std::ios::scientific, std::ios::floatfield);
+    os2 << "# Reusable z_max profile written by pathtube bias \""
+        << name << "\" at step " << cvmodule->step_absolute() << "\n";
+    if (z_max_asymmetric) {
+      os2 << "# s  z_max_plus(s)  z_max_minus(s)\n";
+      for (size_t j = 0; j < n_bins; j++) {
+        os2 << std::setprecision(8)  << bin_center(j)  << " "
+            << std::setprecision(17) << z_max_plus[j]  << " "
+            << std::setprecision(17) << z_max_minus[j] << "\n";
+      }
+    } else {
+      os2 << "# s  z_max(s)\n";
+      for (size_t j = 0; j < n_bins; j++) {
+        os2 << std::setprecision(8)  << bin_center(j) << " "
+            << std::setprecision(17) << z_max_plus[j] << "\n";
+      }
+    }
+    cvmodule->proxy->flush_output_stream(output_z_max_profile_file);
+    cvmodule->proxy->close_output_stream(output_z_max_profile_file);
+  }
+
+  // Reusable z_floor profile (loadable via zFloorProfileFile).
+  if (z_floor_active && !output_z_floor_profile_file.empty()) {
+    std::ostream &os3 = cvmodule->proxy->output_stream(
+      output_z_floor_profile_file, "pathtube zFloor dump");
+    if (!os3)
+      return cvmodule->error("Error: pathtube cannot open "
+                             "outputZFloorProfileFile \"" +
+                             output_z_floor_profile_file + "\".\n",
+                             COLVARS_FILE_ERROR);
+    os3.setf(std::ios::scientific, std::ios::floatfield);
+    os3 << "# Reusable z_floor profile written by pathtube bias \""
+        << name << "\" at step " << cvmodule->step_absolute() << "\n";
+    os3 << "# s  z_floor(s)\n";
+    for (size_t j = 0; j < n_bins; j++) {
+      os3 << std::setprecision(8)  << bin_center(j) << " "
+          << std::setprecision(17) << z_floor_bin[j] << "\n";
+    }
+    cvmodule->proxy->flush_output_stream(output_z_floor_profile_file);
+    cvmodule->proxy->close_output_stream(output_z_floor_profile_file);
+  }
+  return COLVARS_OK;
+}
 
 
 int colvarbias_pathtube::load_two_col_profile(std::string const &fname,
