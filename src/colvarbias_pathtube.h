@@ -122,8 +122,15 @@ protected:
 
   // ---- Histogram ----
   size_t    n_z_hist_bins     = 60;
-  cvm::real z_hist_half_range = 0.0;  ///< Derived in init.
-  cvm::real z_hist_bin_width  = 0.0;  ///< Derived in init.
+  /// Per-s-bin dz-histogram geometry. The histogram for s-bin j spans
+  /// [z_hist_lo[j], z_hist_lo[j] + n_z_hist_bins*z_hist_bin_width[j]].
+  /// Default (zHistAutoRange off) initializes every bin to the legacy
+  /// uniform [-1.5*zMaxMax, +1.5*zMaxMax] so behavior is unchanged.
+  /// With zHistAutoRange on, each bin re-ranges to follow its own dz data
+  /// ([mean_dz +/- 6 sigma_dz]), fully decoupled from zMaxMax.
+  bool                   z_hist_auto_range = false;
+  std::vector<cvm::real> z_hist_lo;
+  std::vector<cvm::real> z_hist_bin_width;
 
   // ---- Sample gating ----
   cvm::real n_min  = 100.0;
@@ -147,6 +154,11 @@ protected:
   // ---- NEW: spec §6 flags ----
   bool      anchored             = false;
   bool      frozen               = false;
+  /// If false, the lower (dz < -z_max_minus) wall is disabled entirely and z is
+  /// left free below the floor; only the upper wall acts/adapts. Correct for
+  /// one-sided perpendicular coordinates (azpathCV/aspathCV), where z is
+  /// unbounded below and the floor is ~its most-negative reachable value.
+  bool      lower_wall           = true;
   int       jacobian_dim         = 0;
   int       flat_pmf_widen_after = 5;
   cvm::real flat_pmf_widen_factor = 1.5;
@@ -154,7 +166,8 @@ protected:
 
   // ---- Derived from jacobian_dim (set in init) ----
   cvm::real jacobian_factor = 0.0;   ///< = (3 - jacobian_dim) / 2.
-  cvm::real jacobian_dz_ref = 0.0;   ///< = 0.25 * z_hist_bin_width.
+  /// Per-bin jacobian dz reference (= 0.25 * z_hist_bin_width[j]) is now
+  /// computed locally where needed, since the bin width is per-s-bin.
 
   // ---- Cached at init ----
   cvm::real kT_phys = 0.0;   ///< boltzmann * target_temperature; refreshed in update.
@@ -164,6 +177,9 @@ protected:
   bool        output_envelope       = true;
   size_t      output_profile_freq   = 0;
   std::string output_profile_file;
+  /// 2D map of the per-bin dz-histogram over (s, z): raw weighted counts plus
+  /// the conditional free energy F(z|s). Written at output_profile_freq.
+  std::string output_2d_pmf_file;
   bool        output_history        = false;
   bool        output_evaluation     = false;
   size_t      history_freq          = 0;
@@ -232,16 +248,16 @@ protected:
   inline cvm::real bin_center(size_t j) const {
     return s_min + (static_cast<cvm::real>(j) + cvm::real(0.5)) * bin_spacing;
   }
-  inline long z_bin_of(cvm::real dz) const {
-    if (z_hist_bin_width <= 0.0) return -1;
+  inline long z_bin_of(cvm::real dz, size_t j) const {
+    if (j >= z_hist_bin_width.size() || z_hist_bin_width[j] <= 0.0) return -1;
     long const k = static_cast<long>(
-      std::floor((dz + z_hist_half_range) / z_hist_bin_width));
+      std::floor((dz - z_hist_lo[j]) / z_hist_bin_width[j]));
     if (k < 0 || k >= static_cast<long>(n_z_hist_bins)) return -1;
     return k;
   }
-  inline cvm::real z_bin_center(size_t k) const {
-    return -z_hist_half_range +
-           (static_cast<cvm::real>(k) + cvm::real(0.5)) * z_hist_bin_width;
+  inline cvm::real z_bin_center(size_t k, size_t j) const {
+    return z_hist_lo[j] +
+           (static_cast<cvm::real>(k) + cvm::real(0.5)) * z_hist_bin_width[j];
   }
 
   // ===== Algorithm helpers (defined across later phases) =====
@@ -264,6 +280,11 @@ protected:
   /// from `F_hat_raw`. Returns 0 when `jacobian_dim <= 0`.
   cvm::real jacobian_shift(size_t j, cvm::real dz_val) const;
 
+  /// Re-size bin `j`'s dz-histogram window to follow its dz data
+  /// ([mean +/- 6 sigma], hysteresis-gated). Resets z_hist[j] on a re-range.
+  /// Only invoked when zHistAutoRange is on.
+  void update_z_hist_range(size_t j);
+
   /// Contour adaptation step for bin `j`. Updates z_max_+/-[j],
   /// flat_pmf_widen_counter[j], contour_fail_streak[j].
   void adapt_contour_bin(size_t j);
@@ -280,6 +301,11 @@ protected:
 
   /// Periodic per-bin envelope dump.
   int write_profile_file();
+
+  /// Write the 2D (s, z) map of the dz-histogram: raw weighted counts and the
+  /// conditional free energy F(z|s) = -kT ln H - jacobian, per column. The
+  /// joint surface is F(s,z) = F(z|s) + CZAR F(s) (add F(s) downstream).
+  int write_2d_pmf_file();
 
   // ----- Profile loaders -----
   int load_two_col_profile(std::string const &fname,

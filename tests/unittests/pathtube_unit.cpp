@@ -18,6 +18,9 @@
 #include <cmath>
 #include <cstdint>
 #include <iostream>
+#include <fstream>
+#include <sstream>
+#include <string>
 #include <vector>
 
 #include "colvarbias_pathtube.h"
@@ -56,8 +59,12 @@ public:
   using colvarbias_pathtube::z_max_max;
   using colvarbias_pathtube::z_max_dF_target;
   using colvarbias_pathtube::n_z_hist_bins;
-  using colvarbias_pathtube::z_hist_half_range;
+  using colvarbias_pathtube::z_hist_lo;
   using colvarbias_pathtube::z_hist_bin_width;
+  using colvarbias_pathtube::z_hist_auto_range;
+  using colvarbias_pathtube::update_z_hist_range;
+  using colvarbias_pathtube::output_2d_pmf_file;
+  using colvarbias_pathtube::write_2d_pmf_file;
   using colvarbias_pathtube::n_min;
   using colvarbias_pathtube::n_full;
   using colvarbias_pathtube::adapt_stride;
@@ -72,7 +79,6 @@ public:
   using colvarbias_pathtube::flat_pmf_widen_factor;
   using colvarbias_pathtube::flat_pmf_max_widens;
   using colvarbias_pathtube::jacobian_factor;
-  using colvarbias_pathtube::jacobian_dz_ref;
   using colvarbias_pathtube::kT_phys;
   using colvarbias_pathtube::xl_kT;
   using colvarbias_pathtube::mode;
@@ -127,9 +133,7 @@ void configure_default(pathtube_test &b)
   b.z_max_dF_target = 0.6;
 
   b.n_z_hist_bins     = 60;
-  b.z_hist_half_range = 1.5 * b.z_max_max;
-  b.z_hist_bin_width  = 2.0 * b.z_hist_half_range / b.n_z_hist_bins;
-  b.jacobian_dz_ref   = 0.25 * b.z_hist_bin_width;
+  b.z_hist_auto_range = false;
 
   b.n_min  = 100.0;
   b.n_full = 1000.0;
@@ -167,6 +171,11 @@ void configure_default(pathtube_test &b)
   b.have_prev_xl_force = false;
 
   b.z_hist.assign(b.n_bins, std::vector<cvm::real>(b.n_z_hist_bins, 0.0));
+  {
+    cvm::real const half = 1.5 * b.z_max_max;   // legacy uniform window
+    b.z_hist_lo.assign(b.n_bins, -half);
+    b.z_hist_bin_width.assign(b.n_bins, 2.0 * half / b.n_z_hist_bins);
+  }
   b.dz_sum_long.assign(b.n_bins,    0.0);
   b.dz_sq_long.assign(b.n_bins,     0.0);
   b.dz_weight_long.assign(b.n_bins, 0.0);
@@ -190,7 +199,7 @@ cvm::real fill_gaussian_hist(pathtube_test &b, size_t j,
                              cvm::real total_weight)
 {
   for (size_t k = 0; k < b.n_z_hist_bins; k++) {
-    cvm::real const dz = b.z_bin_center(k);
+    cvm::real const dz = b.z_bin_center(k, j);
     cvm::real const arg = (dz - dz_peak) / sigma_dz;
     b.z_hist[j][k] = total_weight * std::exp(-0.5 * arg * arg);
   }
@@ -218,8 +227,8 @@ int test_bin_roundtrip(pathtube_test &b)
     }
   }
   for (size_t k = 0; k < b.n_z_hist_bins; k++) {
-    cvm::real const dz = b.z_bin_center(k);
-    long const kk = b.z_bin_of(dz);
+    cvm::real const dz = b.z_bin_center(k, 0);
+    long const kk = b.z_bin_of(dz, 0);
     if (kk != static_cast<long>(k)) {
       std::cerr << "z_bin round-trip failed at k=" << k
                 << " (got back " << kk << ")\n";
@@ -254,7 +263,7 @@ int test_find_contour_vanilla(pathtube_test &b)
   int fails = 0;
   if (!ok_p)                                          { std::cerr << "vanilla find_contour +1 failed\n"; fails++; }
   if (!ok_m)                                          { std::cerr << "vanilla find_contour -1 failed\n"; fails++; }
-  cvm::real const tol = b.z_hist_bin_width;
+  cvm::real const tol = b.z_hist_bin_width[j];
   if (ok_p && !approx_eq(z_plus,  +expected, tol))    { std::cerr << "vanilla +crossing " << z_plus  << " vs " <<  expected << "\n"; fails++; }
   if (ok_m && !approx_eq(z_minus, -expected, tol))    { std::cerr << "vanilla -crossing " << z_minus << " vs " << -expected << "\n"; fails++; }
   return fails;
@@ -270,7 +279,7 @@ int test_find_contour_anchored(pathtube_test &b)
   cvm::real const peak     = 0.05;
   cvm::real const sigma_dz = 0.04;
   for (size_t k = 0; k < b.n_z_hist_bins; k++) {
-    cvm::real const dz = b.z_bin_center(k);
+    cvm::real const dz = b.z_bin_center(k, j);
     cvm::real const arg = (dz - peak) / sigma_dz;
     b.z_hist[j][k] = 1000.0 * std::exp(-0.5 * arg * arg);
   }
@@ -286,7 +295,7 @@ int test_find_contour_anchored(pathtube_test &b)
   cvm::real const half   = std::sqrt(halfsq);
   cvm::real const expected_plus  = peak + half;
   cvm::real const expected_minus = peak - half;
-  cvm::real const tol = 1.5 * b.z_hist_bin_width;
+  cvm::real const tol = 1.5 * b.z_hist_bin_width[j];
   if (ok_p && !approx_eq(z_plus,  expected_plus,  tol)) { std::cerr << "anchored +crossing " << z_plus  << " vs " << expected_plus  << "\n"; fails++; }
   if (ok_m && !approx_eq(z_minus, expected_minus, tol)) { std::cerr << "anchored -crossing " << z_minus << " vs " << expected_minus << "\n"; fails++; }
   b.anchored = false;  // reset
@@ -307,9 +316,9 @@ int test_jacobian_shift(pathtube_test &b)
   std::fill(b.z_hist[j].begin(), b.z_hist[j].end(), 0.0);
   size_t const k_peak = 40;                                // dz ~ +0.21
   b.z_hist[j][k_peak] = 1.0;
-  cvm::real const peak_center = b.z_bin_center(k_peak);
-  cvm::real const dz_ref      = std::max(std::fabs(peak_center),
-                                          b.jacobian_dz_ref);
+  cvm::real const peak_center = b.z_bin_center(k_peak, j);
+  cvm::real const jac_dz_ref  = 0.25 * b.z_hist_bin_width[j];
+  cvm::real const dz_ref      = std::max(std::fabs(peak_center), jac_dz_ref);
 
   // jacobian_dim = 0 => shift = 0 always (legacy behavior preserved).
   b.jacobian_dim = 0;
@@ -320,7 +329,7 @@ int test_jacobian_shift(pathtube_test &b)
   b.jacobian_dim = 2;
   b.jacobian_factor = (3.0 - b.jacobian_dim) / 2.0;
   cvm::real const dz_test = 0.05;
-  cvm::real const dz_abs  = std::max(std::fabs(dz_test), b.jacobian_dz_ref);
+  cvm::real const dz_abs  = std::max(std::fabs(dz_test), jac_dz_ref);
   cvm::real const expected_dim2 = 0.5 * b.kT_phys * std::log(dz_abs / dz_ref);
   if (!approx_eq(b.jacobian_shift(j, dz_test), expected_dim2, 1e-12)) { std::cerr << "jac dim=2 mismatch\n"; fails++; }
 
@@ -502,6 +511,104 @@ int test_state_roundtrip(colvarmodule *cvmod)
 } // anonymous namespace
 
 
+// zHistAutoRange: the per-bin dz window must follow the data ([mean +/- 6 sigma])
+// and be fully decoupled from zMaxMax (the old coupling made bin width ~ zMaxMax).
+int test_zhist_autorange(pathtube_test &b)
+{
+  int fails = 0;
+  size_t const j = 3;
+  cvm::real const Kf = 6.0;
+
+  // Loose excursion cap: under the OLD coupling this forced bin width
+  // ~ 3*zMaxMax/n = 3*300/60 = 15, blind to any tight dz distribution.
+  b.z_max_max = 300.0;
+
+  // (a) chignolin-like tight data: mean 0.5, sigma 0.2.
+  {
+    cvm::real const mean = 0.5, sd = 0.2, W = 1.0e4;
+    b.dz_weight_long[j] = W;
+    b.dz_sum_long[j]    = W * mean;
+    b.dz_sq_long[j]     = W * (sd*sd + mean*mean);
+    b.anchored = false;
+    b.update_z_hist_range(j);
+    cvm::real const exp_lo = mean - Kf*sd;
+    cvm::real const exp_w  = (2.0*Kf*sd) / b.n_z_hist_bins;
+    if (!approx_eq(b.z_hist_lo[j],        exp_lo, 1e-9)) { std::cerr << "autorange lo "    << b.z_hist_lo[j]        << " vs " << exp_lo << "\n"; fails++; }
+    if (!approx_eq(b.z_hist_bin_width[j], exp_w,  1e-9)) { std::cerr << "autorange width " << b.z_hist_bin_width[j] << " vs " << exp_w  << "\n"; fails++; }
+    if (b.z_hist_bin_width[j] > 0.1) { std::cerr << "autorange width still coupled to zMaxMax\n"; fails++; }  // sigma-scale ~0.04, not ~15
+  }
+
+  // (b) NANMA-like: data rides far from the floor (mean 100, sigma 5).
+  //     Not anchored => window follows the data; dz=0 is OUTSIDE [70,130].
+  {
+    cvm::real const mean = 100.0, sd = 5.0, W = 1.0e4;
+    b.dz_weight_long[j] = W;
+    b.dz_sum_long[j]    = W * mean;
+    b.dz_sq_long[j]     = W * (sd*sd + mean*mean);
+    b.anchored = false;
+    b.update_z_hist_range(j);
+    if (b.z_bin_of(0.0, j) >= 0) { std::cerr << "autorange: dz=0 wrongly in-range when not anchored\n"; fails++; }
+    if (b.z_bin_of(100.0, j) < 0) { std::cerr << "autorange: data mean not in-range\n"; fails++; }
+  }
+
+  // (c) anchored => dz=0 forced into the window.
+  {
+    b.anchored = true;
+    b.update_z_hist_range(j);
+    if (b.z_bin_of(0.0, j) < 0) { std::cerr << "autorange: dz=0 not in-range when anchored\n"; fails++; }
+    b.anchored = false;
+  }
+  return fails;
+}
+
+
+// 2D PMF writer: fills two bins with Gaussians, writes the (s,z) map, reads it
+// back and checks structure (rows/block, blank separators), the z = floor+dz
+// mapping, and F_cond = 0 at each column's peak.
+int test_2d_pmf_output(pathtube_test &b)
+{
+  int fails = 0;
+  b.anchored = false;
+  for (size_t j = 0; j < b.n_bins; j++) std::fill(b.z_hist[j].begin(), b.z_hist[j].end(), 0.0);
+  b.z_floor_bin[5] = -1.50;  fill_gaussian_hist(b, 5, /*peak*/0.0,  0.04, 1000.0);
+  b.z_floor_bin[8] = -1.45;  fill_gaussian_hist(b, 8, /*peak*/0.10, 0.04, 1000.0);
+
+  b.output_2d_pmf_file = "/tmp/pathtube_2d_unit.dat";
+  if (b.write_2d_pmf_file() != COLVARS_OK) { std::cerr << "write_2d_pmf_file returned error\n"; return ++fails; }
+
+  std::ifstream in("/tmp/pathtube_2d_unit.dat");
+  if (!in) { std::cerr << "2d pmf file not written\n"; return ++fails; }
+  size_t data_rows = 0, blanks = 0, fcond_count = 0;
+  cvm::real min_fcond = 1e9, max_neg = 0.0;
+  std::string line;
+  while (std::getline(in, line)) {
+    if (line.empty()) { blanks++; continue; }
+    if (line[0] == '#') continue;
+    std::istringstream ls(line);
+    cvm::real s, z, dz, w; std::string fcond;
+    if (!(ls >> s >> z >> dz >> w >> fcond)) continue;
+    data_rows++;
+    // z = floor + dz must hold for the bins we filled (5: floor -1.5).
+    if (std::fabs(s - b.bin_center(5)) < 1e-6 && !approx_eq(z, -1.50 + dz, 1e-5)) {
+      std::cerr << "2d z != floor+dz at s-bin 5\n"; fails++;
+    }
+    if (fcond != "nan") {
+      cvm::real const f = std::stod(fcond);
+      min_fcond = std::min(min_fcond, f);
+      max_neg   = std::min(max_neg, f);     // F_cond is referenced to the peak => >= 0
+      fcond_count++;
+    }
+  }
+  if (data_rows != b.n_bins * b.n_z_hist_bins) { std::cerr << "2d rows " << data_rows << " != " << b.n_bins*b.n_z_hist_bins << "\n"; fails++; }
+  if (blanks != b.n_bins)                       { std::cerr << "2d blank separators " << blanks << " != " << b.n_bins << "\n"; fails++; }
+  if (fcond_count == 0)                         { std::cerr << "2d no F_cond rows\n"; fails++; }
+  if (std::fabs(min_fcond) > 1e-6)              { std::cerr << "2d min F_cond " << min_fcond << " != 0 (peak ref)\n"; fails++; }
+  if (max_neg < -1e-6)                          { std::cerr << "2d F_cond went negative " << max_neg << "\n"; fails++; }
+  b.output_2d_pmf_file.clear();
+  return fails;
+}
+
+
 int main(int /*argc*/, char const * /*argv*/[])
 {
   // Spin up cvmodule via proxy_stub so cvmodule->error / log don't crash.
@@ -519,6 +626,8 @@ int main(int /*argc*/, char const * /*argv*/[])
   fails += test_jacobian_shift(b);                 std::cout << "jacobian_shift:     " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
   fails += test_widen_detector(b);                 std::cout << "widen_detector:     " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
   fails += test_zfloor_relax(b);                   std::cout << "zfloor_relax:       " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
+  fails += test_zhist_autorange(b);                std::cout << "zhist_autorange:    " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
+  fails += test_2d_pmf_output(b);                  std::cout << "2d_pmf_output:      " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
   fails += test_state_roundtrip(cvmodule);         std::cout << "state_roundtrip:    " << (fails > prev ? "FAIL" : "ok") << "\n";
 
   // proxy intentionally not deleted — leaking on test exit avoids the
