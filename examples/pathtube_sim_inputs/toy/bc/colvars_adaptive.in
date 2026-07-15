@@ -1,0 +1,115 @@
+# dwell_v5 headline: pure WTM (unbiased) + ADAPTIVE pathtube (target 0.6).
+# Adaptive opens wide at the soft channel (s~0.34) and pinches at the trap (s~0.66).
+
+colvarsTrajFrequency      200
+colvarsRestartFrequency   20000
+
+colvar {
+    name x_cv
+    width 0.05
+    distanceZ {
+        main { atomNumbers 1 }
+        ref  { dummyAtom (0.0, 0.0, 0.0) }
+        axis (1.0, 0.0, 0.0)
+    }
+}
+
+colvar {
+    name y_cv
+    width 0.05
+    distanceZ {
+        main { atomNumbers 1 }
+        ref  { dummyAtom (0.0, 0.0, 0.0) }
+        axis (0.0, 1.0, 0.0)
+    }
+}
+
+colvar {
+    name s
+    width 0.02
+    lowerBoundary 0.0
+    upperBoundary 1.0
+
+    aspathCV {
+        distanceZ {
+            main { atomNumbers 1 }
+            ref  { dummyAtom (0.0, 0.0, 0.0) }
+            axis (1.0, 0.0, 0.0)
+        }
+        distanceZ {
+            main { atomNumbers 1 }
+            ref  { dummyAtom (0.0, 0.0, 0.0) }
+            axis (0.0, 1.0, 0.0)
+        }
+        pathFile path_dwell_v5.txt
+    }
+}
+
+colvar {
+    name z
+    width 0.05
+
+    azpathCV {
+        distanceZ {
+            main { atomNumbers 1 }
+            ref  { dummyAtom (0.0, 0.0, 0.0) }
+            axis (1.0, 0.0, 0.0)
+        }
+        distanceZ {
+            main { atomNumbers 1 }
+            ref  { dummyAtom (0.0, 0.0, 0.0) }
+            axis (0.0, 1.0, 0.0)
+        }
+        pathFile path_dwell_v5.txt
+    }
+}
+
+harmonicWalls {
+    name swall
+    colvars s
+    lowerWalls 0.05
+    upperWalls 0.95
+    forceConstant 1.0
+}
+
+metadynamics {
+    name              wtm_s
+    colvars           s
+    hillWeight        0.05
+    hillWidth         4.0
+    newHillFrequency  500
+    wellTempered      on
+    biasTemperature   3000
+    writeFreeEnergyFile on
+    outputFreq        10000
+}
+
+pathtube {
+    name tube
+    colvars z s
+    mode adaptive
+    zMaxAsymmetric yes
+    zHistAutoRange on
+    lowerWall off
+    forceConstant 500.0
+    nBins 30
+    sRange 0.0 1.0
+    binSmoothing 1.0
+    zMaxInitial 1.0
+    zMaxMin 0.02
+    zMaxMax 2.5
+    zMaxFreeEnergyTarget 1.2
+    adaptStride 200
+    adaptRelaxTime 1000
+    nZHistBins 100
+    minSamples 200
+    fullSamples 1000
+    zFloorPathFile path_dwell_v5.txt
+    zFloorAdaptive no
+    jacobianDim 2
+    anchored no
+    freezeTube no
+    outputZMaxProfileFile oc_zmax_envelope.dat
+    outputProfileFreq 10000
+    outputProfileFile tube.profile
+}

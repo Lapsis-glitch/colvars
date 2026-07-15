@@ -1,0 +1,20 @@
+* CHARMM-style parameter file for Muller-Brown single-atom test.
+* No real bonded or non-bonded interactions; the MB potential is supplied
+* by tclForces. The X atom type must still be declared.
+
+ATOMS
+MASS    1  X    1.00800
+
+BONDS
+
+ANGLES
+
+DIHEDRALS
+
+IMPROPER
+
+NONBONDED nbxmod  5 atom cdiel shift vatom vdistance vswitch -
+cutnb 100.0 ctofnb 99.0 ctonnb 98.0 eps 1.0 e14fac 1.0 wmin 1.5
+X        0.000000  -0.000010    0.000000
+
+END

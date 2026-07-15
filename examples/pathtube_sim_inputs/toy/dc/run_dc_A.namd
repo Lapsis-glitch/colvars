@@ -1,0 +1,40 @@
+# STAGE A: dual-channel, adaptive contour pathtube on upper channel.
+# Output prefix: dcA_run. Envelope: dcA_zmax_envelope.dat.
+
+structure         system.psf
+coordinates       system.pdb
+paraTypeCharmm    on
+parameters        par.prm
+
+cutoff            50.0
+pairlistdist      55.0
+switching         off
+exclude           1-2
+oneFourScaling    1.0
+
+COMmotion           yes
+rigidBonds          none
+
+temperature         300.0
+langevin            on
+langevinTemp        300.0
+langevinDamping     5.0
+langevinHydrogen    no
+
+timestep            1.0
+nonbondedFreq       1
+fullElectFrequency  1
+stepspercycle       10
+
+outputName          dcA_run
+outputEnergies      1000
+dcdfreq             1000
+restartfreq         50000
+
+tclForces           on
+tclForcesScript     dc_potential.tcl
+
+colvars             on
+colvarsConfig       colvars_dc_A.in
+
+run 500000

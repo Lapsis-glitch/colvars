@@ -1,0 +1,136 @@
+colvarsTrajFrequency 100
+colvarsRestartFrequency 50000
+
+colvar {
+     name apath_s_dihed
+     outputTotalForce
+     lowerBoundary         0.1
+     upperBoundary         0.9
+     width                 0.01
+     subtractAppliedForce on
+     expandBoundaries on
+
+     extendedLagrangian    on
+     extendedFluctuation   0.01
+     extendedLangevinDamping 10.0
+
+     aspathCV {
+         weights {0.7071068 0.7071068}
+         dihedral {
+             name 001
+             group1 {atomNumbers {13}}
+             group2 {atomNumbers {15}}
+             group3 {atomNumbers {17}}
+             group4 {atomNumbers {1}}
+         }
+         dihedral {
+             name 002
+             group1 {atomNumbers {3}}
+             group2 {atomNumbers {1}}
+             group3 {atomNumbers {17}}
+             group4 {atomNumbers {15}}
+         }
+         pathFile ./path.txt
+     }
+}
+
+colvar {
+     name apath_z_dihed
+
+     azpathCV {
+         weights {0.7071068 0.7071068}
+         dihedral {
+             name 001
+             group1 {atomNumbers {13}}
+             group2 {atomNumbers {15}}
+             group3 {atomNumbers {17}}
+             group4 {atomNumbers {1}}
+         }
+         dihedral {
+             name 002
+             group1 {atomNumbers {3}}
+             group2 {atomNumbers {1}}
+             group3 {atomNumbers {17}}
+             group4 {atomNumbers {15}}
+         }
+         pathFile ./path.txt
+     }
+}
+
+colvar {
+     name phi
+     dihedral {
+         group1 {atomNumbers {13}}
+         group2 {atomNumbers {15}}
+         group3 {atomNumbers {17}}
+         group4 {atomNumbers {1}}
+     }
+}
+
+colvar {
+     name psi
+     dihedral {
+         group1 {atomNumbers {3}}
+         group2 {atomNumbers {1}}
+         group3 {atomNumbers {17}}
+         group4 {atomNumbers {15}}
+     }
+}
+
+harmonicWalls {
+     colvars            apath_s_dihed
+     lowerWalls         0.1
+     upperWalls         0.9
+     forceConstant      1.0
+     bypassExtendedLagrangian off
+}
+
+
+
+abf {
+     colvars apath_s_dihed
+     fullSamples 5000
+     writeCZARwindowFile yes
+}
+
+metadynamics {
+    colvars apath_s_dihed
+    hillWidth 2.0
+    hillWeight 0.2
+    wellTempered on
+    biasTemperature 1000
+    writeHillsTrajectory on
+}
+
+pathtube {
+    name              tube
+    colvars           apath_z_dihed apath_s_dihed
+    mode              adaptive
+    zMaxAsymmetric    yes
+    lowerWall          off
+    zHistAutoRange     on
+    forceConstant     0.001
+    nBins             99
+    sRange            0.1 0.9
+    binSmoothing      1.0
+    zMaxInitial       100.0
+    zMaxMin           10.0
+    zMaxMax           5000.0
+    zMaxFreeEnergyTarget  1.78848      # Fz = 3 kT (300 K)
+    adaptStride       2000
+    adaptStartSteps   0
+    adaptRelaxTime    50000
+    nZHistBins        99
+    minSamples        500
+    fullSamples       5000
+    zFloorAdaptive    no
+    zFloorPathFile    path.txt
+    zFloorRelaxTime   10000
+    outputZMaxProfileFile   tube_fz3_zmax.dat
+    outputZFloorProfileFile tube_fz3_zfloor.dat
+    output2DPmfFile         tube_fz3_2dpmf.dat
+    outputProfileFile       tube_fz3.profile
+    outputProfileFreq       50000
+    outputHistory     no
+    outputEvaluation  no
+}

@@ -1,0 +1,83 @@
+set outName             output/md
+
+
+# MD SETUP
+
+timestep                0.5
+numSteps                10000000            ;# 5 ns @ 0.5 fs
+
+
+# INPUT
+
+set indir               ./ff/
+structure               ${indir}vacuum.psf 
+parameters              ${indir}par_all22_prot.inp
+paraTypeCharmm          on
+
+coordinates             ${indir}pcv_frame3.pdb
+temperature             300
+seed                    74205
+
+# OUTPUT
+
+outputenergies          5000
+outputtiming            5000
+restartfreq             50000
+
+binaryoutput            no
+binaryrestart           yes
+
+outputname              $outName
+restartname             $outName
+
+
+# DCD
+
+DCDfile                 $outName.dcd
+DCDfreq                 100
+DCDUnitCell             yes
+
+
+# CONSTANT-T
+
+langevin                on
+langevinTemp            300.0
+langevinDamping         10.0
+
+
+# SPACE PARTITIONING
+
+splitpatch              hydrogen
+hgroupcutoff            2.8
+stepspercycle           16
+margin                  1.0
+
+
+# CUT-OFFS
+
+switching               off
+switchdist              18.0
+cutoff                  20.0
+pairlistdist            22.0
+
+
+# 1-4 NON-BONDED
+
+exclude                 scaled1-4
+1-4scaling              1.0
+
+
+# COM
+
+commotion               no
+
+
+# SHAKE
+
+rigidbonds              all
+
+
+# ABF
+
+colvars	on
+colvarsConfig           md.in

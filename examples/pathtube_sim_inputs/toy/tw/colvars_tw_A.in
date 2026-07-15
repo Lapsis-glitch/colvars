@@ -1,0 +1,128 @@
+# STAGE A (triple-well): adaptive contour, floor = z*(s) from encoded path.
+# See ../mb/colvars_mb_A.in for the workflow rationale.
+
+colvarsTrajFrequency      100
+colvarsRestartFrequency   10000
+
+colvar {
+    name x_cv
+    width 0.05
+    distanceZ {
+        main { atomNumbers 1 }
+        ref  { dummyAtom (0.0, 0.0, 0.0) }
+        axis (1.0, 0.0, 0.0)
+    }
+}
+
+colvar {
+    name y_cv
+    width 0.05
+    distanceZ {
+        main { atomNumbers 1 }
+        ref  { dummyAtom (0.0, 0.0, 0.0) }
+        axis (0.0, 1.0, 0.0)
+    }
+}
+
+colvar {
+    name s
+    width 0.02
+    lowerBoundary 0.0
+    upperBoundary 1.0
+
+    extendedLagrangian      on
+    extendedFluctuation     0.02
+    extendedTimeConstant    200
+    extendedLangevinDamping 10
+
+    aspathCV {
+        distanceZ {
+            main { atomNumbers 1 }
+            ref  { dummyAtom (0.0, 0.0, 0.0) }
+            axis (1.0, 0.0, 0.0)
+        }
+        distanceZ {
+            main { atomNumbers 1 }
+            ref  { dummyAtom (0.0, 0.0, 0.0) }
+            axis (0.0, 1.0, 0.0)
+        }
+        pathFile path_tw_direct15.txt
+    }
+}
+
+colvar {
+    name z
+    width 0.05
+
+    azpathCV {
+        distanceZ {
+            main { atomNumbers 1 }
+            ref  { dummyAtom (0.0, 0.0, 0.0) }
+            axis (1.0, 0.0, 0.0)
+        }
+        distanceZ {
+            main { atomNumbers 1 }
+            ref  { dummyAtom (0.0, 0.0, 0.0) }
+            axis (0.0, 1.0, 0.0)
+        }
+        pathFile path_tw_direct15.txt
+    }
+}
+
+abf {
+    name             abf_s
+    colvars          s
+    fullSamples      500
+    CZARestimator    on
+    historyFreq      50000
+    outputFreq       5000
+}
+
+metadynamics {
+    name              wtm_s
+    colvars           s
+    hillWeight        0.05
+    hillWidth         4.0
+    newHillFrequency  500
+    wellTempered      on
+    biasTemperature   3000
+}
+
+pathtube {
+    name              tube
+    colvars           z s
+
+    mode               adaptive
+    zMaxAsymmetric     yes
+    zHistAutoRange     on
+    lowerWall          off
+
+    forceConstant      1000.0
+    nBins              30
+    sRange             0.0 1.0
+    binSmoothing       1.0
+
+    zMaxInitial        0.15
+    zMaxMin            0.001
+    zMaxMax            0.5
+
+    zMaxFreeEnergyTarget 0.6
+    adaptStride          200
+    adaptRelaxTime       2000
+
+    nZHistBins           60
+    minSamples           200
+    fullSamples          1000
+
+    zFloorPathFile       path_tw_direct15.txt
+    zFloorAdaptive       no
+
+    jacobianDim          2
+    anchored             no
+    freezeTube           no
+
+    outputZMaxProfileFile   twA_zmax_envelope.dat
+    outputProfileFreq       5000
+    output2DPmfFile         twA_2dpmf.dat
+    outputProfileFile       twA_tube.profile
+}

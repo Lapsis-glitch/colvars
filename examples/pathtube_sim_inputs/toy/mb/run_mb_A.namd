@@ -1,0 +1,49 @@
+# STAGE A: adaptive-contour pathtube on MB.
+# Output prefix: mbA_run. Envelope output: mbA_zmax_envelope.dat.
+# Stage B (run_mb_B.namd) reads that envelope via zMaxProfileFile.
+
+structure         system.psf
+coordinates       system.pdb
+paraTypeCharmm    on
+parameters        par.prm
+
+# No real nonbonded. The single X atom can't see itself.
+cutoff            50.0
+pairlistdist      55.0
+switching         off
+exclude           1-2
+oneFourScaling    1.0
+
+# Langevin dynamics. COM motion MUST be enabled (1-atom system: COM is
+# the only atom; removing COM velocity zeroes its motion).
+COMmotion           yes
+rigidBonds          none
+
+temperature         300.0
+langevin            on
+langevinTemp        300.0
+langevinDamping     5.0
+langevinHydrogen    no
+
+# Time stepping: 1 fs -> 500_000 steps = 500 ps = 500_000 model time units.
+timestep            1.0
+nonbondedFreq       1
+fullElectFrequency  1
+stepspercycle       10
+
+# Outputs.
+outputName          mbA_run
+outputEnergies      1000
+dcdfreq             1000
+restartfreq         50000
+
+# Muller-Brown V(x,y) + 2D plane restraint (z -> 0) via tclForces.
+tclForces           on
+tclForcesScript     mb_potential.tcl
+
+# Pathtube + aspath/azpath + WTM-eABF.
+colvars             on
+colvarsConfig       colvars_mb_A.in
+
+# 500k steps = 500 ps. Matches Python --n-steps 500000.
+run 500000

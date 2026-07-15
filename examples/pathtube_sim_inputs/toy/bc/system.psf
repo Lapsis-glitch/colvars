@@ -1,0 +1,35 @@
+PSF
+
+       1 !NTITLE
+ REMARKS Single-atom system for Muller-Brown 2D test
+
+       1 !NATOM
+       1 X    1    XXX  X1   X      0.000000       12.01100           0
+
+       0 !NBOND: bonds
+
+
+       0 !NTHETA: angles
+
+
+       0 !NPHI: dihedrals
+
+
+       0 !NIMPHI: impropers
+
+
+       0 !NDON: donors
+
+
+       0 !NACC: acceptors
+
+
+       0 !NNB
+
+       0
+
+
+       1       0 !NGRP
+
+
+       0       0       0

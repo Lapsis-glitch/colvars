@@ -1,0 +1,157 @@
+colvarsTrajFrequency       1000
+colvarsRestartFrequency    10000
+smp                        off
+
+
+# 1. CVs
+
+colvar {
+   name apath_s
+
+   lowerBoundary           0.06
+   upperBoundary           0.95
+   width                  0.005
+   subtractAppliedForce      on
+   expandBoundaries on
+
+   extendedLagrangian        on
+   extendedFluctuation    0.002
+   extendedLangevinDamping  1.0
+
+   aspathCV {
+      weights { 0.70710678118654752440 0.70710678118654752440 }
+      distance {                 
+         group1 {                
+           atomnumbers  31       
+         }                       
+         group2 {                
+           atomnumbers  92       
+         }                       
+      }                          
+      distance {                 
+         group1 {                
+           atomnumbers  31       
+         }                       
+         group2 {                
+           atomnumbers 106       
+         }                       
+      }                          
+      pathFile ./path.txt
+   }
+}
+
+colvar {
+    name apath_z
+
+    azpathCV {
+      weights { 0.70710678118654752440 0.70710678118654752440 }
+      distance {                 
+         group1 {                
+           atomnumbers  31       
+         }                       
+         group2 {                
+           atomnumbers  92       
+         }                       
+      }                          
+      distance {                 
+         group1 {                
+           atomnumbers  31       
+         }                       
+         group2 {                
+           atomnumbers 106       
+         }                       
+      }                          
+      pathFile ./path.txt
+   }
+}
+
+
+colvar {
+   name hydrogenbond1
+
+
+   distance {
+      group1 {
+        atomnumbers  31
+      }
+      group2 {
+        atomnumbers  92
+      }
+   }
+}
+
+colvar {
+   name hydrogenbond2
+
+
+   distance {
+      group1 {
+        atomnumbers  31
+      }
+      group2 {
+        atomnumbers 106
+      }
+   }
+}
+
+
+# 2. RESTRAINTS           
+
+harmonicWalls {
+    name                res_apath_s
+    colvars             apath_s
+    lowerWalls          0.06 
+    upperWalls          0.95 
+    forceConstant       10.0
+    outputEnergy        on
+}
+
+
+
+# 3. WTM-eABF             
+
+abf {
+    colvars           apath_s
+    fullSamples          2000
+    writeCZARwindowFile   yes
+    integrate              on
+    historyFreq 1000000
+}
+
+metadynamics {
+    colvars           apath_s
+    hillWidth             2.0
+    hillWeight            0.1
+    wellTempered           on
+    biasTemperature      4000
+}
+
+
+# z confinement: adaptive pathtube, Fz = 1 kT (calibrated to distance-based z ~ O(1))
+pathtube {
+    name              tube
+    colvars           apath_z apath_s
+    mode              adaptive
+    zMaxAsymmetric    yes
+    forceConstant     10.0
+    nBins             99
+    sRange            0.06 0.95
+    binSmoothing      1.0
+    zMaxInitial       0.5
+    zMaxMin           0.05
+    zMaxMax           3.0
+    zMaxFreeEnergyTarget  0.67565
+    adaptStride       2000
+    adaptStartSteps   0
+    adaptRelaxTime    50000
+    nZHistBins        99
+    minSamples        500
+    fullSamples       2000
+    zFloorAdaptive    no
+    zFloorPathFile    path.txt
+    zFloorRelaxTime   10000
+    outputZMaxProfileFile   tube_fz1_zmax.dat
+    outputZFloorProfileFile tube_fz1_zfloor.dat
+    outputProfileFile       tube_fz1.profile
+    outputProfileFreq       10000
+}

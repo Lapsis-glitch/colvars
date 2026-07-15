@@ -1,0 +1,124 @@
+##################################################
+# PCV
+##################################################
+
+
+# NUMBER OF MD-STEPS
+
+numsteps                2500000            ;# 10 ns first look (was 1 us)
+
+
+# TOPOLOGY
+
+structure               inputs/chignolin.psf
+
+
+# FORCE FIELD
+
+source                  inputs/ff14SB/namdrc.ff14SB
+source                  inputs/solvents/namdrc.tip3p
+
+parameters              inputs/ff14SB/parm10.prm
+parameters              inputs/ff14SB/frcmod.ff14SB.prm
+parameters              inputs/solvents/tip3p_ions.str
+waterModel              tip3
+
+
+# 1-4 TERMs AMBER
+
+exclude        	        scaled1-4
+1-4scaling     	        0.83333333
+
+
+# INPUT FILES
+
+coordinates             inputs/chignolin.pdb
+binCoordinates		inputs/Equilibration/equilibrate.restart.coor
+binVelocities  		inputs/Equilibration/equilibrate.restart.vel
+
+# PBC
+
+extendedSystem          inputs/Equilibration/equilibrate.restart.xsc
+
+
+# OUTPUT FILES
+
+binaryoutput            no  
+binaryrestart           yes
+
+outputname              output/md
+
+
+# FREQUENCY FOR DUMPING OUTPUT DATA
+
+outputenergies          10000
+outputtiming            10000
+outputpressure          10000
+restartfreq             10000
+XSTFreq                 10000
+dcdFreq                 10000
+
+
+# CUT-OFFs
+
+hgroupcutoff            2.8
+switching               off
+cutoff                  8.0
+pairlistdist            12.0
+
+
+# CONSTANT-T
+
+set temperature         340.0
+
+stochRescale 		on
+stochRescaleTemp 	$temperature
+stochRescalePeriod      1.0
+
+
+# CONSTANT-P
+
+langevinPiston        	on
+langevinpistontarget  	1.01325 
+langevinpistonperiod  	400
+langevinpistondecay   	300
+langevinpistontemp    	$temperature
+useGroupPressure      	yes  
+useFlexibleCell       	no
+
+
+# MULTIPLE TIME-STEP PROPAGATOR
+
+timestep                4.0
+nonbondedFreq       	1
+fullElectFrequency  	2
+
+
+# ELECTROSTATICS
+
+PME                    	yes
+PMEGridSpacing         	1.2
+
+
+# SHAKE/RATTLE
+
+rigidbonds              all
+
+
+# PARALLELISM
+
+splitpatch              hydrogen
+
+
+
+# GPU
+
+usePMECUDA          	on
+SOAintegrate 		off   ;# GPU-resident not in this (offload) CUDA build; offload also safer for colvars
+CUDASOAintegrate 	off
+
+
+# COLVARS
+
+colvars                 on
+colvarsConfig           pcv_fz1.colvars

@@ -1,0 +1,171 @@
+# STAGE A: adaptive-contour pathtube. Builds the envelope z_max+-(s) that
+# captures the contour |F(dz | s) - F(0 | s)| = dF_target around the path.
+#
+# Floor is locked to z*(s), the value of azpathCV evaluated on the encoded
+# path itself (loaded via zFloorPathFile). The envelope adapts; the floor
+# does not. Stage B reads the envelope back from outputZMaxProfileFile.
+#
+# Run order:
+#   1. namd3 run_mb_A.namd  ->  writes mbA_zmax_envelope.dat (envelope)
+#   2. namd3 run_mb_B.namd  ->  reads mbA_zmax_envelope.dat, prescribed run
+#
+# Requires NAMD built against pathtube-aware colvars; pathtube does not
+# exist in stock NAMD 3.0.1.
+
+colvarsTrajFrequency      100
+colvarsRestartFrequency   10000
+
+# Origin reference atom is provided by atomNumbersGroup magic: we use the
+# atom itself with axis projections. distance_z projects (atom - origin)
+# onto the chosen axis, returning a scalar; that scalar IS x (or y).
+#
+# atomNumbers refers to the single X atom in system.pdb. We synthesize an
+# "origin" group via dummyAtom at (0,0,0) to project against.
+
+# ----- x = projection of (atom - origin) onto (1,0,0) -----------------
+colvar {
+    name x_cv
+    width 0.05
+    distanceZ {
+        main { atomNumbers 1 }
+        ref  { dummyAtom (0.0, 0.0, 0.0) }
+        axis (1.0, 0.0, 0.0)
+    }
+}
+
+# ----- y = projection of (atom - origin) onto (0,1,0) -----------------
+colvar {
+    name y_cv
+    width 0.05
+    distanceZ {
+        main { atomNumbers 1 }
+        ref  { dummyAtom (0.0, 0.0, 0.0) }
+        axis (0.0, 1.0, 0.0)
+    }
+}
+
+# ----- s = aspathCV over (x, y) ---------------------------------------
+colvar {
+    name s
+    width 0.02
+    lowerBoundary 0.0
+    upperBoundary 1.0
+
+    # eABF auxiliary coordinate: required because aspathCV has no
+    # Jacobian derivative, so ABF cannot get the total force on the
+    # physical CV directly. With extendedLagrangian on, ABF + WTM act
+    # on the fictitious variable; CZAR recovers F(s) on the physical s.
+    extendedLagrangian   on
+    extendedFluctuation  0.02      # sigma of aux coord, matches width
+    extendedTimeConstant 200       # fs; period of aux coord oscillation
+    extendedLangevinDamping 10     # 1/ps; thermostat on aux coord
+
+    aspathCV {
+        distanceZ {
+            main { atomNumbers 1 }
+            ref  { dummyAtom (0.0, 0.0, 0.0) }
+            axis (1.0, 0.0, 0.0)
+        }
+        distanceZ {
+            main { atomNumbers 1 }
+            ref  { dummyAtom (0.0, 0.0, 0.0) }
+            axis (0.0, 1.0, 0.0)
+        }
+        # 15 (x, y) frames along the MEP — generated from Python
+        # legacy/test_mueller_brown_pathtube.py:PATH_MEP_15
+        pathFile path_mep15.txt
+        # lambda auto-computed (recommended; see CVBasedPath::init).
+    }
+}
+
+# ----- z = azpathCV (signed perp distance) over the same (x, y) -------
+colvar {
+    name z
+    width 0.05
+
+    azpathCV {
+        distanceZ {
+            main { atomNumbers 1 }
+            ref  { dummyAtom (0.0, 0.0, 0.0) }
+            axis (1.0, 0.0, 0.0)
+        }
+        distanceZ {
+            main { atomNumbers 1 }
+            ref  { dummyAtom (0.0, 0.0, 0.0) }
+            axis (0.0, 1.0, 0.0)
+        }
+        pathFile path_mep15.txt
+    }
+}
+
+# ----- WTM-eABF on s --------------------------------------------------
+abf {
+    name             abf_s
+    colvars          s
+    fullSamples      500
+    CZARestimator    on
+    historyFreq      50000
+    outputFreq       5000
+}
+
+metadynamics {
+    name              wtm_s
+    colvars           s
+    hillWeight        0.05
+    # Colvars: sigma = width * hillWidth / 2.  With width 0.02, hillWidth 4
+    # gives sigma = 0.04 = 2 grid spacings.  (Previous value 0.04 produced
+    # sigma 0.0004, ~50x narrower than the grid -> hills did not overlap.)
+    hillWidth         4.0
+    newHillFrequency  500
+    wellTempered      on
+    biasTemperature   3000
+}
+
+# ----- pathtube on (z, s) ---------------------------------------------
+# STAGE A semantics:
+#   - floor z_floor(s) = z*(s), i.e. azpathCV evaluated on the encoded path
+#     (via zFloorPathFile; zFloorAdaptive no -> floor frozen at z*(s))
+#   - envelope z_max+-(s) adapts via contour to capture |F(dz|s)-F(0|s)| = dF_target
+#   - asymmetric: + and - sides adapt independently
+pathtube {
+    name              tube
+    colvars           z s              # order: z first, s second
+
+    mode               adaptive
+    zMaxAsymmetric     yes
+    zHistAutoRange     on
+    lowerWall          off
+
+    forceConstant      1000.0
+    nBins              30
+    sRange             0.0 1.0
+    binSmoothing       1.0
+
+    # Envelope initial guess + rails. zMaxMax is wide enough for the
+    # contour to settle wherever the dF_target boundary turns out to be.
+    zMaxInitial        0.15
+    zMaxMin            0.001
+    zMaxMax            0.5
+
+    zMaxFreeEnergyTarget 0.6           # dF_target: 1 kT at 300 K
+    adaptStride          200
+    adaptRelaxTime       2000
+
+    nZHistBins           60
+    minSamples           200
+    fullSamples          1000
+
+    # Floor = z*(s) on the encoded path. zFloorAdaptive no -> never moves.
+    zFloorPathFile       path_mep15.txt
+    zFloorAdaptive       no
+
+    jacobianDim          2             # 2D CV-space azpath -> entropic correction
+    anchored             no
+    freezeTube           no
+
+    # STAGE A output: the envelope file Stage B will read back.
+    outputZMaxProfileFile   mbA_zmax_envelope.dat   # 3 cols (s, z+, z-)
+    outputProfileFreq       5000
+    output2DPmfFile         mbA_2dpmf.dat
+    outputProfileFile       mbA_tube.profile
+}
