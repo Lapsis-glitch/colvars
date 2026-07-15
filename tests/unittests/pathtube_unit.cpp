@@ -80,7 +80,6 @@ public:
   using colvarbias_pathtube::flat_pmf_max_widens;
   using colvarbias_pathtube::jacobian_factor;
   using colvarbias_pathtube::kT_phys;
-  using colvarbias_pathtube::xl_kT;
   using colvarbias_pathtube::mode;
   using colvarbias_pathtube::MODE_ADAPTIVE;
   using colvarbias_pathtube::MODE_PRESCRIBED;
@@ -93,11 +92,6 @@ public:
   using colvarbias_pathtube::z_floor_bin;
   using colvarbias_pathtube::z_floor_ref_bin;
   using colvarbias_pathtube::n_samp;
-  using colvarbias_pathtube::z_max_plus_vel;
-  using colvarbias_pathtube::z_max_minus_vel;
-  using colvarbias_pathtube::z_max_plus_force_prev;
-  using colvarbias_pathtube::z_max_minus_force_prev;
-  using colvarbias_pathtube::have_prev_xl_force;
   using colvarbias_pathtube::z_hist;
   using colvarbias_pathtube::dz_sum_long;
   using colvarbias_pathtube::dz_sq_long;
@@ -153,7 +147,6 @@ void configure_default(pathtube_test &b)
   b.flat_pmf_max_widens   = 3;
 
   b.kT_phys = 0.6;
-  b.xl_kT   = 0.6;
   b.mode    = pathtube_test::MODE_ADAPTIVE;
 
   b.z_max_plus.assign(b.n_bins,      b.z_max_initial);
@@ -163,12 +156,6 @@ void configure_default(pathtube_test &b)
   b.z_floor_bin.assign(b.n_bins,     0.0);
   b.z_floor_ref_bin.assign(b.n_bins, 0.0);
   b.n_samp.assign(b.n_bins, 0.0);
-
-  b.z_max_plus_vel.assign(b.n_bins, 0.0);
-  b.z_max_minus_vel.assign(b.n_bins, 0.0);
-  b.z_max_plus_force_prev.assign(b.n_bins, 0.0);
-  b.z_max_minus_force_prev.assign(b.n_bins, 0.0);
-  b.have_prev_xl_force = false;
 
   b.z_hist.assign(b.n_bins, std::vector<cvm::real>(b.n_z_hist_bins, 0.0));
   {
@@ -439,10 +426,6 @@ int test_state_roundtrip(colvarmodule *cvmod)
     a.z_floor_bin[j]           = 0.02 * j;
     a.z_floor_ref_bin[j]       = 0.01 * j;
     a.n_samp[j]                = 50.0 + j;
-    a.z_max_plus_vel[j]        = 0.001 * j;
-    a.z_max_minus_vel[j]       = -0.001 * j;
-    a.z_max_plus_force_prev[j] = 0.5 * j;
-    a.z_max_minus_force_prev[j] = -0.5 * j;
     a.dz_sum_long[j]           = 0.7 * j;
     a.dz_sq_long[j]            = 0.3 * j;
     a.dz_weight_long[j]        = 10.0 + j;
@@ -484,10 +467,6 @@ int test_state_roundtrip(colvarmodule *cvmod)
     if (a.z_floor_bin[j]           != b.z_floor_bin[j])            { std::cerr << "z_floor_bin mismatch j=" << j << "\n"; fails++; }
     if (a.z_floor_ref_bin[j]       != b.z_floor_ref_bin[j])        { std::cerr << "z_floor_ref_bin mismatch j=" << j << "\n"; fails++; }
     if (a.n_samp[j]                != b.n_samp[j])                 { std::cerr << "n_samp mismatch j=" << j << "\n"; fails++; }
-    if (a.z_max_plus_vel[j]        != b.z_max_plus_vel[j])         { std::cerr << "vel+ mismatch j=" << j << "\n"; fails++; }
-    if (a.z_max_minus_vel[j]       != b.z_max_minus_vel[j])        { std::cerr << "vel- mismatch j=" << j << "\n"; fails++; }
-    if (a.z_max_plus_force_prev[j] != b.z_max_plus_force_prev[j])  { std::cerr << "fprev+ mismatch j=" << j << "\n"; fails++; }
-    if (a.z_max_minus_force_prev[j] != b.z_max_minus_force_prev[j]){ std::cerr << "fprev- mismatch j=" << j << "\n"; fails++; }
     if (a.dz_sum_long[j]           != b.dz_sum_long[j])            { std::cerr << "dz_sum_long mismatch j=" << j << "\n"; fails++; }
     if (a.dz_sq_long[j]            != b.dz_sq_long[j])             { std::cerr << "dz_sq_long mismatch j=" << j << "\n"; fails++; }
     if (a.dz_weight_long[j]        != b.dz_weight_long[j])         { std::cerr << "dz_weight_long mismatch j=" << j << "\n"; fails++; }
@@ -504,7 +483,6 @@ int test_state_roundtrip(colvarmodule *cvmod)
   }
   if (a.wall_hits_window  != b.wall_hits_window)  { std::cerr << "wall_hits mismatch\n"; fails++; }
   if (a.total_hits_window != b.total_hits_window) { std::cerr << "total_hits mismatch\n"; fails++; }
-  if (!b.have_prev_xl_force) { std::cerr << "have_prev_xl_force should be true after read\n"; fails++; }
   return fails;
 }
 

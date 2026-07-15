@@ -38,7 +38,6 @@ pathtube {
     name tube
     colvars         z s
     mode            adaptive
-    adaptMethod     contour
     zMaxAsymmetric  yes
 
     forceConstant   100.0

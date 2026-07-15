@@ -37,15 +37,11 @@
 ///   - adaptive  : envelope evolves so it tracks the local PMF contour
 ///                 F(dz | s) - F(0 | s) = dF_target.
 ///
-/// Two adaptation methods (`adaptMethod`, adaptive mode only):
-///   - contour: every `adaptStride` steps, relax `z_max_+/-[j]` toward
-///              the empirical contour read from a per-bin 1D dz
-///              histogram, with relaxation rate `adaptStride /
-///              adaptRelaxTime`. Gaussian-fallback when the histogram
-///              has no crossing inside its range.
-///   - xl     : BAOAB Langevin on `z_max_+/-[j]` with `xlMass`,
-///              `xlFriction`, `xlTemp`; force = wall back-action +
-///              `xlFEStrength * (dF_target - F_hat)`.
+/// In adaptive mode the envelope is relaxed toward the empirical PMF
+/// contour: every `adaptStride` steps, `z_max_+/-[j]` is relaxed toward
+/// the contour read from a per-bin 1D dz histogram, with relaxation rate
+/// `adaptStride / adaptRelaxTime`. Gaussian-fallback is used when the
+/// histogram has no crossing inside its range.
 ///
 /// `z_floor[j]` may be loaded from a 2-col `zFloorProfileFile`,
 /// computed from a `zFloorPathFile` (requires aspath/azpath-flavored
@@ -89,13 +85,11 @@ public:
 protected:
 
   enum mode_t { MODE_PRESCRIBED, MODE_ADAPTIVE };
-  enum adapt_method_t { ADAPT_CONTOUR, ADAPT_XL };
 
   // ===== Configuration (set in init, immutable thereafter) =====
 
-  // ---- Mode + method ----
+  // ---- Mode ----
   mode_t          mode             = MODE_ADAPTIVE;
-  adapt_method_t  adapt_method     = ADAPT_CONTOUR;
   bool            z_max_asymmetric = true;
 
   // ---- s-grid + wall ----
@@ -136,12 +130,6 @@ protected:
   cvm::real n_min  = 100.0;
   cvm::real n_full = 1000.0;
 
-  // ---- XL ----
-  cvm::real xl_mass        = 5.0;
-  cvm::real xl_friction    = 50.0;
-  cvm::real xl_temp        = 0.0;   ///< If 0 in init, set to target_temperature().
-  cvm::real xl_fe_strength = 0.6;
-
   // ---- z_floor ----
   bool        z_floor_active     = false;  ///< true if any z_floor-related keyword set or adaptive.
   bool        z_floor_adaptive   = true;
@@ -154,6 +142,12 @@ protected:
   // ---- NEW: spec §6 flags ----
   bool      anchored             = false;
   bool      frozen               = false;
+  /// If true, treat the per-bin envelope z_max(s) as a slowly-varying parameter:
+  /// drop the d z_max/d s term from the wall's force on the progress colvar s, so
+  /// an s-dependent (e.g. adaptive) envelope does not exert a spurious force along
+  /// s and therefore does not bias F(s). Fixed uniform tubes have d z_max/d s = 0,
+  /// so they are unaffected. The d z_floor/d s (path-geometry) term is kept.
+  bool      adiabatic_envelope   = false;
   /// If false, the lower (dz < -z_max_minus) wall is disabled entirely and z is
   /// left free below the floor; only the upper wall acts/adapts. Correct for
   /// one-sided perpendicular coordinates (azpathCV/aspathCV), where z is
@@ -171,7 +165,6 @@ protected:
 
   // ---- Cached at init ----
   cvm::real kT_phys = 0.0;   ///< boltzmann * target_temperature; refreshed in update.
-  cvm::real xl_kT   = 0.0;   ///< boltzmann * xl_temp.
 
   // ---- Output ----
   bool        output_envelope       = true;
@@ -200,13 +193,6 @@ protected:
 
   // ---- Sample count (soft, kernel-weighted) ----
   std::vector<cvm::real> n_samp;
-
-  // ---- XL Langevin DoFs ----
-  std::vector<cvm::real> z_max_plus_vel;
-  std::vector<cvm::real> z_max_minus_vel;
-  std::vector<cvm::real> z_max_plus_force_prev;
-  std::vector<cvm::real> z_max_minus_force_prev;
-  bool                   have_prev_xl_force = false;
 
   // ---- Per-bin 1D dz histogram (z_hist[j][k]) ----
   std::vector<std::vector<cvm::real>> z_hist;
@@ -288,12 +274,6 @@ protected:
   /// Contour adaptation step for bin `j`. Updates z_max_+/-[j],
   /// flat_pmf_widen_counter[j], contour_fail_streak[j].
   void adapt_contour_bin(size_t j);
-
-  /// FE-feedback force on (z_max_plus[j], z_max_minus[j]). Sets to 0
-  /// when the histogram is empty or the wall is outside the histogram.
-  void compute_xl_fe_force(size_t j,
-                           cvm::real &F_plus_fe,
-                           cvm::real &F_minus_fe);
 
   /// Relax z_floor[j] toward weighted-mean dz; reset z_hist[j] and
   /// dz_*_long[j] (past samples were against the *old* floor).

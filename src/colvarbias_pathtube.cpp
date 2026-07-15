@@ -8,8 +8,9 @@
 // Colvars repository at GitHub.
 
 // Path-tube bias. See colvarbias_pathtube.h for an overview of the two
-// modes (prescribed / adaptive) and the two adaptation methods
-// (contour / xl). Algorithm of record is the Python reference at
+// modes (prescribed / adaptive); the adaptive mode relaxes the envelope
+// toward the empirical PMF contour. Algorithm of record is the Python
+// reference at
 //   wtm_eabf/bias/pathtube.py
 // and the spec at
 //   notes/colvars_implementation_spec.md
@@ -19,7 +20,6 @@
 //   P2: init()  + profile loaders + path-file z_floor seed
 //   P3: update() shared per-step machinery
 //   P4: contour adaptation
-//   P5: XL adaptation
 //   P6: NEW features (jacobianDim, anchored, freezeTube, flatPmf*)
 //   P7: traj + profile output
 //   P8: state I/O
@@ -432,16 +432,6 @@ int colvarbias_pathtube::init(std::string const &conf)
                            COLVARS_INPUT_ERROR);
   }
 
-  std::string method_str = "contour";
-  get_keyval(conf, "adaptMethod", method_str, method_str);
-  if (method_str == "contour") adapt_method = ADAPT_CONTOUR;
-  else if (method_str == "xl") adapt_method = ADAPT_XL;
-  else {
-    return cvmodule->error("Error: pathtube \"adaptMethod\" must be contour "
-                           "or xl; got \"" + method_str + "\".\n",
-                           COLVARS_INPUT_ERROR);
-  }
-
   get_keyval(conf, "zMaxAsymmetric", z_max_asymmetric, z_max_asymmetric);
 
   // ---- s-grid + wall ----
@@ -469,10 +459,10 @@ int colvarbias_pathtube::init(std::string const &conf)
   get_keyval(conf, "outputZMaxProfileFile",
              output_z_max_profile_file, std::string(""));
 
-  // dF default = 3 kT at target temperature.
+  // dF default = 1 kT at target temperature.
   cvm::real const T_target  = cvmodule->proxy->target_temperature();
   cvm::real const kT_target = cvmodule->proxy->boltzmann() * T_target;
-  cvm::real const dF_default = 3.0 * kT_target;
+  cvm::real const dF_default = 1.0 * kT_target;
   get_keyval(conf, "zMaxFreeEnergyTarget", z_max_dF_target, dF_default);
 
   // ---- Adaptation ----
@@ -487,12 +477,6 @@ int colvarbias_pathtube::init(std::string const &conf)
   // ---- Sample gating ----
   get_keyval(conf, "minSamples",  n_min,  n_min);
   get_keyval(conf, "fullSamples", n_full, n_full);
-
-  // ---- XL ----
-  get_keyval(conf, "xlMass",       xl_mass,        xl_mass);
-  get_keyval(conf, "xlFriction",   xl_friction,    xl_friction);
-  get_keyval(conf, "xlTemp",       xl_temp,        T_target);
-  get_keyval(conf, "xlFEStrength", xl_fe_strength, xl_fe_strength);
 
   // ---- z_floor ----
   get_keyval(conf, "zFloorAdaptive",   z_floor_adaptive,   z_floor_adaptive);
@@ -511,6 +495,7 @@ int colvarbias_pathtube::init(std::string const &conf)
   // ---- NEW (spec §6) ----
   get_keyval(conf, "anchored",            anchored,             anchored);
   get_keyval(conf, "freezeTube",          frozen,               frozen);
+  get_keyval(conf, "adiabaticEnvelope",   adiabatic_envelope,   adiabatic_envelope);
   get_keyval(conf, "lowerWall",           lower_wall,           lower_wall);
   get_keyval(conf, "jacobianDim",         jacobian_dim,         jacobian_dim);
   get_keyval(conf, "flatPmfWidenAfter",   flat_pmf_widen_after, flat_pmf_widen_after);
@@ -571,14 +556,6 @@ int colvarbias_pathtube::init(std::string const &conf)
     if (n_z_hist_bins < 4)
       return cvmodule->error("Error: pathtube nZHistBins must be >= 4.\n",
                              COLVARS_INPUT_ERROR);
-    if (adapt_method == ADAPT_XL) {
-      if (xl_mass <= 0.0 || xl_friction < 0.0 || xl_temp < 0.0)
-        return cvmodule->error("Error: pathtube xlMass must be > 0; xlFriction "
-                               "and xlTemp must be >= 0.\n", COLVARS_INPUT_ERROR);
-      if (xl_fe_strength < 0.0)
-        return cvmodule->error("Error: pathtube xlFEStrength must be >= 0.\n",
-                               COLVARS_INPUT_ERROR);
-    }
   }
   if (z_floor_active) {
     if (!z_floor_profile_file.empty() && !z_floor_path_file.empty())
@@ -604,7 +581,6 @@ int colvarbias_pathtube::init(std::string const &conf)
   sigma             = bin_smoothing * bin_spacing;
   jacobian_factor   = (3.0 - static_cast<cvm::real>(jacobian_dim)) / 2.0;
   kT_phys           = kT_target;
-  xl_kT             = cvmodule->proxy->boltzmann() * xl_temp;
 
   // ---- Allocate per-bin arrays ----
   z_max_plus.assign(n_bins, z_max_initial);
@@ -614,12 +590,6 @@ int colvarbias_pathtube::init(std::string const &conf)
   z_floor_bin.assign(n_bins,     z_floor_active ? z_floor_initial : 0.0);
   z_floor_ref_bin.assign(n_bins, z_floor_active ? z_floor_initial : 0.0);
   n_samp.assign(n_bins, 0.0);
-
-  z_max_plus_vel.assign(n_bins, 0.0);
-  z_max_minus_vel.assign(n_bins, 0.0);
-  z_max_plus_force_prev.assign(n_bins, 0.0);
-  z_max_minus_force_prev.assign(n_bins, 0.0);
-  have_prev_xl_force = false;
 
   // Per-bin dz-histogram geometry. Default (zHistAutoRange off): every bin
   // uses the legacy uniform [-1.5*zMaxMax, +1.5*zMaxMax] window, so behavior
@@ -690,7 +660,6 @@ int colvarbias_pathtube::init(std::string const &conf)
   }
 
   cvmodule->log("Pathtube bias \"" + name + "\" initialized: mode=" + mode_str +
-                ", adaptMethod=" + method_str +
                 (z_max_asymmetric ? " (asymmetric)" : " (symmetric)") +
                 ", nBins=" + cvm::to_str(n_bins) +
                 ", s in [" + cvm::to_str(s_min) + ", " + cvm::to_str(s_max) +
@@ -700,10 +669,11 @@ int colvarbias_pathtube::init(std::string const &conf)
                   "disabled, z free below the floor; only the upper wall "
                   "acts and adapts.\n");
   }
-  if (frozen || anchored || jacobian_dim > 0) {
+  if (frozen || anchored || adiabatic_envelope || jacobian_dim > 0) {
     cvmodule->log("  pathtube NEW flags:" +
                   std::string(frozen ? " freezeTube" : "") +
                   std::string(anchored ? " anchored" : "") +
+                  std::string(adiabatic_envelope ? " adiabaticEnvelope" : "") +
                   (jacobian_dim > 0
                     ? " jacobianDim=" + cvm::to_str(jacobian_dim)
                     : std::string()) +
@@ -798,28 +768,24 @@ int colvarbias_pathtube::update()
 
   // 4. Wall force.
   cvm::real const dz = z - Zf_s;
+  // adiabaticEnvelope: drop the d z_max/d s term so the (possibly adaptive)
+  // envelope's s-gradient exerts no spurious force on the progress colvar s.
+  cvm::real const Zp_p_eff = adiabatic_envelope ? 0.0 : Zp_p;
+  cvm::real const Zm_p_eff = adiabatic_envelope ? 0.0 : Zm_p;
   cvm::real U = 0.0;
   cvm::real Fz = 0.0, Fs = 0.0;
-  std::vector<cvm::real> Fwall_zp(ja.size(), 0.0);
-  std::vector<cvm::real> Fwall_zm(ja.size(), 0.0);
   bool wall_active_now = false;
   if (dz > Zp_s) {
     cvm::real const ex = dz - Zp_s;
     U  = 0.5 * force_k * ex * ex;
     Fz = -force_k * ex;
-    if (s_in_range) Fs = +force_k * ex * (Zf_p + Zp_p);
-    for (size_t a = 0; a < ja.size(); a++) {
-      Fwall_zp[a] = +force_k * ex * W[a] * r[a];
-    }
+    if (s_in_range) Fs = +force_k * ex * (Zf_p + Zp_p_eff);
     wall_active_now = true;
   } else if (lower_wall && dz < -Zm_s) {
     cvm::real const ex = -dz - Zm_s;       // positive
     U  = 0.5 * force_k * ex * ex;
     Fz = +force_k * ex;
-    if (s_in_range) Fs = +force_k * ex * (Zm_p - Zf_p);
-    for (size_t a = 0; a < ja.size(); a++) {
-      Fwall_zm[a] = +force_k * ex * W[a] * r[a];
-    }
+    if (s_in_range) Fs = +force_k * ex * (Zm_p_eff - Zf_p);
     wall_active_now = true;
   }
 
@@ -885,8 +851,8 @@ int colvarbias_pathtube::update()
     && ((adapt_stride > 0) ? (step % adapt_stride == 0) : false);
 
   // Re-size each s-bin's dz-histogram window to follow its own data
-  // (zHistAutoRange). Runs before the contour/xl estimators read the
-  // histogram, so they always see well-resolved bins independent of zMaxMax.
+  // (zHistAutoRange). Runs before the contour estimator reads the
+  // histogram, so it always sees well-resolved bins independent of zMaxMax.
   if (z_hist_auto_range && adapt_window_open) {
     for (size_t j = 0; j < n_bins; j++) {
       if (dz_weight_long[j] >= n_min) {
@@ -895,94 +861,12 @@ int colvarbias_pathtube::update()
     }
   }
 
-  if (adapt_window_open && adapt_method == ADAPT_CONTOUR) {
+  if (adapt_window_open) {
     for (size_t j = 0; j < n_bins; j++) {
       if (dz_weight_long[j] >= n_min) {
         adapt_contour_bin(j);
       }
     }
-  }
-
-  // XL adaptation runs every step (no adapt_stride gate, no
-  // adapt_start_steps gate) when adaptMethod=xl. Spec §5.
-  if (mode == MODE_ADAPTIVE && adapt_method == ADAPT_XL) {
-    cvm::real const dt    = cvmodule->dt();
-    cvm::real const inv_M = (xl_mass > 0.0) ? (1.0 / xl_mass) : 0.0;
-    cvm::real const c1    = std::exp(-xl_friction * dt);
-    cvm::real const c2    = std::sqrt((xl_kT * inv_M) *
-                                      std::max(cvm::real(0.0),
-                                               1.0 - c1 * c1));
-
-    // Assemble F_now per active bin per side. The wall back-action
-    // Fwall_zp[a] / Fwall_zm[a] was set in step 4 above; at most one
-    // of the two is non-zero per step.
-    std::vector<cvm::real> F_plus_now(ja.size(), 0.0);
-    std::vector<cvm::real> F_minus_now(ja.size(), 0.0);
-    for (size_t a = 0; a < ja.size(); a++) {
-      size_t const j = ja[a];
-      cvm::real F_p_fe = 0.0, F_m_fe = 0.0;
-      compute_xl_fe_force(j, F_p_fe, F_m_fe);
-      if (z_max_asymmetric) {
-        F_plus_now[a]  = Fwall_zp[a] + r[a] * F_p_fe;
-        F_minus_now[a] = Fwall_zm[a] + r[a] * F_m_fe;
-      } else {
-        // Symmetric: both walls' back-action drives a single DoF.
-        F_plus_now[a]  = Fwall_zp[a] + Fwall_zm[a] + r[a] * F_p_fe;
-        F_minus_now[a] = F_plus_now[a];
-      }
-    }
-
-    // BAOAB propagate the per-bin DoFs (only if we have F_prev from
-    // the previous step to use in the leading half-V kick).
-    if (have_prev_xl_force && step > 0) {
-      for (size_t a = 0; a < ja.size(); a++) {
-        size_t const j = ja[a];
-
-        // +z_max side
-        {
-          cvm::real x = z_max_plus[j];
-          cvm::real v = z_max_plus_vel[j];
-          cvm::real const F_prev = z_max_plus_force_prev[j];
-          v += 0.5 * dt * F_prev * inv_M;
-          x += 0.5 * dt * v;
-          v  = c1 * v + c2 * cvmodule->rand_gaussian();
-          x += 0.5 * dt * v;
-          v += 0.5 * dt * F_plus_now[a] * inv_M;
-          if (x < z_max_min) { x = z_max_min; v = 0.0; }
-          if (x > z_max_max) { x = z_max_max; v = 0.0; }
-          z_max_plus[j]     = x;
-          z_max_plus_vel[j] = v;
-        }
-
-        // -z_max side: independent in asymmetric mode; mirror in symmetric.
-        // Frozen entirely when the lower wall is disabled (lowerWall off).
-        if (lower_wall && z_max_asymmetric) {
-          cvm::real x = z_max_minus[j];
-          cvm::real v = z_max_minus_vel[j];
-          cvm::real const F_prev = z_max_minus_force_prev[j];
-          v += 0.5 * dt * F_prev * inv_M;
-          x += 0.5 * dt * v;
-          v  = c1 * v + c2 * cvmodule->rand_gaussian();
-          x += 0.5 * dt * v;
-          v += 0.5 * dt * F_minus_now[a] * inv_M;
-          if (x < z_max_min) { x = z_max_min; v = 0.0; }
-          if (x > z_max_max) { x = z_max_max; v = 0.0; }
-          z_max_minus[j]     = x;
-          z_max_minus_vel[j] = v;
-        } else if (lower_wall) {
-          z_max_minus[j]     = z_max_plus[j];
-          z_max_minus_vel[j] = z_max_plus_vel[j];
-        }
-      }
-    }
-
-    // Store F_now as F_prev for the next step's leading kick.
-    for (size_t a = 0; a < ja.size(); a++) {
-      size_t const j = ja[a];
-      z_max_plus_force_prev[j]  = F_plus_now[a];
-      z_max_minus_force_prev[j] = F_minus_now[a];
-    }
-    have_prev_xl_force = true;
   }
 
   if (adapt_window_open && z_floor_adaptive) {
@@ -1179,14 +1063,7 @@ OST &colvarbias_pathtube::write_state_data_template_(OST &os)
        << n_samp[j]          << "\n";
   }
 
-  // ---- Block 2: XL Langevin state (vel + force_prev for both sides) ----
-  write_state_data_key(os, "pathtube_xlforce");
-  for (size_t j = 0; j < n_bins; j++) {
-    os << z_max_plus_vel[j]         << " " << z_max_minus_vel[j]        << " "
-       << z_max_plus_force_prev[j]  << " " << z_max_minus_force_prev[j] << "\n";
-  }
-
-  // ---- Block 3: dz histogram + running moments + window moments ----
+  // ---- Block 2: dz histogram + running moments + window moments ----
   write_state_data_key(os, "pathtube_zhist");
   if (mode == MODE_ADAPTIVE) {
     os << n_z_hist_bins << " " << wall_hits_window << " "
@@ -1209,7 +1086,7 @@ OST &colvarbias_pathtube::write_state_data_template_(OST &os)
     }
   }
 
-  // ---- Block 4 (NEW spec §6): widen counters + post-conv avgs ----
+  // ---- Block 3 (NEW spec §6): widen counters + post-conv avgs ----
   write_state_data_key(os, "pathtube_avg");
   for (size_t j = 0; j < n_bins; j++) {
     os << static_cast<long>(contour_fail_streak[j])    << " "
@@ -1234,10 +1111,6 @@ colvarbias_pathtube::write_state_data_template_<cvm::memory_stream>(
      << z_max_plus_ref << z_max_minus_ref
      << z_floor_bin << z_floor_ref_bin
      << n_samp;
-
-  write_state_data_key(os, "pathtube_xlforce");
-  os << z_max_plus_vel << z_max_minus_vel
-     << z_max_plus_force_prev << z_max_minus_force_prev;
 
   write_state_data_key(os, "pathtube_zhist");
   if (mode == MODE_ADAPTIVE) {
@@ -1275,20 +1148,7 @@ IST &colvarbias_pathtube::read_state_data_template_(IST &is)
     }
   }
 
-  // ---- Block 2: XL state ----
-  if (!read_state_data_key(is, "pathtube_xlforce")) return is;
-  for (size_t j = 0; j < n_bins; j++) {
-    if (!(is >> z_max_plus_vel[j]        >> z_max_minus_vel[j]
-             >> z_max_plus_force_prev[j] >> z_max_minus_force_prev[j])) {
-      cvmodule->error("Error: pathtube failed to read XL state for bin " +
-                      cvm::to_str(j) + ".\n", COLVARS_INPUT_ERROR);
-      return is;
-    }
-  }
-  // Spec §9.2: treat the loaded *_force_prev as the previous-step force.
-  have_prev_xl_force = true;
-
-  // ---- Block 3: histogram + moments ----
+  // ---- Block 2: histogram + moments ----
   if (!read_state_data_key(is, "pathtube_zhist")) return is;
   size_t nzhist_in   = 0;
   size_t wall_hits_in = 0, total_hits_in = 0;
@@ -1338,7 +1198,7 @@ IST &colvarbias_pathtube::read_state_data_template_(IST &is)
     }
   }
 
-  // ---- Block 4 (NEW): widen counters + avgs ----
+  // ---- Block 3 (NEW): widen counters + avgs ----
   if (!read_state_data_key(is, "pathtube_avg")) return is;
   for (size_t j = 0; j < n_bins; j++) {
     long streak_in = 0, widen_in = 0;
@@ -1371,11 +1231,6 @@ colvarbias_pathtube::read_state_data_template_<cvm::memory_stream>(
                     COLVARS_INPUT_ERROR);
     return is;
   }
-
-  if (!read_state_data_key(is, "pathtube_xlforce")) return is;
-  is >> z_max_plus_vel >> z_max_minus_vel
-     >> z_max_plus_force_prev >> z_max_minus_force_prev;
-  have_prev_xl_force = true;
 
   if (!read_state_data_key(is, "pathtube_zhist")) return is;
   size_t nzhist_in = 0;
@@ -1647,41 +1502,6 @@ void colvarbias_pathtube::adapt_contour_bin(size_t j)
     }
   } else {
     contour_fail_streak[j] = 0;
-  }
-}
-
-
-void colvarbias_pathtube::compute_xl_fe_force(size_t j,
-                                              cvm::real &F_plus_fe,
-                                              cvm::real &F_minus_fe)
-{
-  F_plus_fe  = 0.0;
-  F_minus_fe = 0.0;
-  if (j >= z_hist.size() || z_hist[j].empty()) return;
-
-  std::vector<cvm::real> const &H = z_hist[j];
-  cvm::real H_max = H[0];
-  for (size_t k = 1; k < H.size(); k++) if (H[k] > H_max) H_max = H[k];
-  if (!(H_max > 0.0)) return;
-  cvm::real const H_floor = 1.0e-6 * H_max;
-
-  // F_hat(dz) for the current bin's histogram.
-  auto F_hat_at_dz = [&](cvm::real dz_val) -> cvm::real {
-    long const k = z_bin_of(dz_val, j);
-    if (k < 0) return std::numeric_limits<cvm::real>::infinity();
-    cvm::real const Hk    = std::max(H[static_cast<size_t>(k)], H_floor);
-    cvm::real const F_raw = -kT_phys * std::log(Hk / H_max);
-    if (jacobian_dim <= 0) return F_raw;
-    return F_raw - jacobian_shift(j, dz_val);
-  };
-
-  cvm::real const F_at_plus  = F_hat_at_dz(+z_max_plus[j]);
-  cvm::real const F_at_minus = F_hat_at_dz(-z_max_minus[j]);
-  if (std::isfinite(F_at_plus)) {
-    F_plus_fe = -xl_fe_strength * (F_at_plus - z_max_dF_target);
-  }
-  if (std::isfinite(F_at_minus)) {
-    F_minus_fe = -xl_fe_strength * (F_at_minus - z_max_dF_target);
   }
 }
 
