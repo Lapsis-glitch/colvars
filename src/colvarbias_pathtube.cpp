@@ -413,6 +413,17 @@ colvarbias_pathtube::colvarbias_pathtube(colvarmodule *cvmodule_in,
                                          char const *key)
   : colvarbias(cvmodule_in, key)
 {
+  // The tube is a geometric restraint on the physical (z, s): like
+  // harmonicWalls it evaluates the actual colvar values and applies its forces
+  // to the atoms, bypassing any extended-Lagrangian coordinate attached to s
+  // (or z). Otherwise, with an eABF-style extended s, the wall geometry would
+  // follow the fictitious variable and the s-component of the wall force
+  // (-dU/ds, nonzero wherever the envelope has slope) would push the
+  // fictitious particle instead of the system, leaving the physical system
+  // in a non-conservative force field and biasing F(s).
+  // Keyword bypassExtendedLagrangian (default on) can turn this off.
+  provide(f_cvb_bypass_ext_lagrangian);
+  set_enabled(f_cvb_bypass_ext_lagrangian);
 }
 
 
@@ -757,6 +768,10 @@ int colvarbias_pathtube::init(std::string const &conf)
                   "disabled, z free below the floor; only the upper wall "
                   "acts and adapts.\n");
   }
+  if (!is_enabled(f_cvb_bypass_ext_lagrangian)) {
+    cvmodule->log("  pathtube \"" + name + "\": bypassExtendedLagrangian OFF — the tube "
+                  "acts on the extended coordinates (legacy behavior).\n");
+  }
   if (!wall_reweight) {
     cvmodule->log("  pathtube \"" + name + "\": wallReweight OFF — the contour is read "
                   "from the wall-biased histogram (legacy behavior).\n");
@@ -781,8 +796,11 @@ int colvarbias_pathtube::init(std::string const &conf)
 int colvarbias_pathtube::update()
 {
   // 1. Pull (z, s_raw) and clip s.
-  cvm::real const z     = colvars[0]->value().real_value;
-  cvm::real const s_raw = colvars[1]->value().real_value;
+  bool const bypass = is_enabled(f_cvb_bypass_ext_lagrangian);
+  cvm::real const z     = (bypass ? colvars[0]->actual_value()
+                                  : colvars[0]->value()).real_value;
+  cvm::real const s_raw = (bypass ? colvars[1]->actual_value()
+                                  : colvars[1]->value()).real_value;
   cvm::real const s     = std::max(s_min, std::min(s_max, s_raw));
   bool const s_in_range = (s_raw >= s_min) && (s_raw <= s_max);
 
