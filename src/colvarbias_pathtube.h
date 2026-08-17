@@ -153,6 +153,13 @@ protected:
   /// one-sided perpendicular coordinates (azpathCV/aspathCV), where z is
   /// unbounded below and the floor is ~its most-negative reachable value.
   bool      lower_wall           = false;
+  /// Reweight each sample's contribution to the per-bin dz histogram and
+  /// moments by exp(+U/kT), U being the wall energy of that sample, so the
+  /// contour is read from the unbiased conditional density rho_0 = rho_wall
+  /// exp(+beta U) wherever the tail beyond the wall is sampled. Without it a
+  /// wall lying inside the true contour reads F_hist + U and settles too tight,
+  /// increasingly so for stiff walls. Weights are capped at exp(12).
+  bool      wall_reweight        = true;
   /// Embedding dimension D_eff of the path (= number of CVs the path is built
   /// on; d_perp = D_eff - 1). 0 = no Jacobian correction. If the keyword is
   /// absent, init() sets it automatically from the z colvar when that colvar

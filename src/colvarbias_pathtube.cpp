@@ -529,6 +529,7 @@ int colvarbias_pathtube::init(std::string const &conf)
   get_keyval(conf, "freezeTube",          frozen,               frozen);
   get_keyval(conf, "adiabaticEnvelope",   adiabatic_envelope,   adiabatic_envelope);
   get_keyval(conf, "lowerWall",           lower_wall,           lower_wall);
+  get_keyval(conf, "wallReweight",        wall_reweight,        wall_reweight);
   jacobian_dim_given =
     get_keyval(conf, "jacobianDim",       jacobian_dim,         jacobian_dim);
   get_keyval(conf, "flatPmfWidenAfter",   flat_pmf_widen_after, flat_pmf_widen_after);
@@ -756,6 +757,10 @@ int colvarbias_pathtube::init(std::string const &conf)
                   "disabled, z free below the floor; only the upper wall "
                   "acts and adapts.\n");
   }
+  if (!wall_reweight) {
+    cvmodule->log("  pathtube \"" + name + "\": wallReweight OFF — the contour is read "
+                  "from the wall-biased histogram (legacy behavior).\n");
+  }
   if (frozen || anchored || adiabatic_envelope || jacobian_dim > 0) {
     cvmodule->log("  pathtube NEW flags:" +
                   std::string(frozen ? " freezeTube" : "") +
@@ -882,10 +887,16 @@ int colvarbias_pathtube::update()
   colvar_forces[1].real_value = Fs;
 
   // 6. Histogram + dz moments + n_samp + window accumulators.
+  // The sampled conditional density is rho_wall(dz|s) = rho_0 exp(-beta U);
+  // undo the wall's own bias so the contour is read from rho_0 (see
+  // wall_reweight). n_samp keeps the raw kernel weight (bin occupancy).
+  cvm::real const wall_rw = (wall_reweight && kT_phys > 0.0 && U > 0.0)
+    ? std::exp(std::min(U / kT_phys, cvm::real(12.0)))
+    : 1.0;
   if (mode == MODE_ADAPTIVE && can_accumulate_data()) {
     for (size_t a = 0; a < ja.size(); a++) {
       size_t const j = ja[a];
-      cvm::real const Wj = W[a];
+      cvm::real const Wj = W[a] * wall_rw;
       // Each s-bin has its own dz-histogram window, so the bin index must
       // be computed per-j inside the loop (not once for the whole stencil).
       long const k_dz = z_bin_of(dz, j);
@@ -897,7 +908,7 @@ int colvarbias_pathtube::update()
       dz_weight_long[j]    += Wj;
       dz_sq_window[j]      += Wj * dz * dz;
       dz_weight_window[j]  += Wj;
-      n_samp[j]            += Wj;
+      n_samp[j]            += W[a];
     }
     total_hits_window += 1;
     if (wall_active_now) wall_hits_window += 1;
