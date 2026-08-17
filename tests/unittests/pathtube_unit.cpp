@@ -74,6 +74,9 @@ public:
   using colvarbias_pathtube::z_max_asymmetric;
   using colvarbias_pathtube::anchored;
   using colvarbias_pathtube::frozen;
+  using colvarbias_pathtube::lower_wall;
+  using colvarbias_pathtube::contour_resolved;
+  using colvarbias_pathtube::jacobian_squared_metric;
   using colvarbias_pathtube::jacobian_dim;
   using colvarbias_pathtube::flat_pmf_widen_after;
   using colvarbias_pathtube::flat_pmf_widen_factor;
@@ -140,6 +143,8 @@ void configure_default(pathtube_test &b)
   b.z_max_asymmetric = true;
   b.anchored         = false;
   b.frozen           = false;
+  // These tests exercise both walls; lowerWall now defaults to off.
+  b.lower_wall       = true;
   b.jacobian_dim     = 0;
   b.jacobian_factor  = (3.0 - b.jacobian_dim) / 2.0;
   b.flat_pmf_widen_after  = 5;
@@ -156,6 +161,7 @@ void configure_default(pathtube_test &b)
   b.z_floor_bin.assign(b.n_bins,     0.0);
   b.z_floor_ref_bin.assign(b.n_bins, 0.0);
   b.n_samp.assign(b.n_bins, 0.0);
+  b.contour_resolved.assign(b.n_bins, 0);
 
   b.z_hist.assign(b.n_bins, std::vector<cvm::real>(b.n_z_hist_bins, 0.0));
   {
@@ -328,6 +334,69 @@ int test_jacobian_shift(pathtube_test &b)
 
   // Reset to default for subsequent tests.
   b.jacobian_dim    = 0;
+  b.jacobian_factor = 1.5;
+  return fails;
+}
+
+
+// Harmonic fallback of adapt_contour_bin (upper wall) when the histogram
+// does not resolve the contour, for the corrected dimensionality-aware
+// expressions:
+//   squared-distance z (a*pathCV): z_max = (2 beta dF / d_perp) <dz>
+//                                   (= sigma * beta dF * sqrt(2/d_perp) if <dz> <= 0)
+//   distance-like z   (g*pathCV): z_max = sqrt(2 beta dF <dz^2> / d_perp)
+//   jacobianDim = 0 (unknown):     legacy  <dz> + sigma * sqrt(2 beta dF)
+// The bin relaxes toward the target with lam = adapt_stride/adapt_relax_time.
+int test_fallback_formula(pathtube_test &b)
+{
+  int fails = 0;
+  size_t const j = 7;
+  cvm::real const lam = std::min<cvm::real>(1.0, b.adapt_stride / b.adapt_relax_time);
+  cvm::real const beta_dF = b.z_max_dF_target / b.kT_phys;
+  auto run_case = [&](int jdim, bool squared, cvm::real mean, cvm::real msq,
+                      cvm::real expected_target, char const *label) {
+    std::fill(b.z_hist[j].begin(), b.z_hist[j].end(), 0.0);   // contour never found
+    b.jacobian_dim = jdim;
+    b.jacobian_squared_metric = squared;
+    b.jacobian_factor = squared ? (3.0 - jdim) / 2.0 : (2.0 - jdim);
+    cvm::real const W = 10.0 * b.n_min;
+    b.dz_weight_long[j] = W;
+    b.dz_sum_long[j]    = mean * W;
+    b.dz_sq_long[j]     = msq  * W;
+    cvm::real const z0 = 0.5 * (b.z_max_min + b.z_max_max);
+    b.z_max_plus[j]  = z0;
+    b.z_max_minus[j] = z0;
+    b.contour_fail_streak[j]    = 0;
+    b.flat_pmf_widen_counter[j] = 0;
+    b.adapt_contour_bin(j);
+    cvm::real const tgt = std::max(b.z_max_min, std::min(b.z_max_max, expected_target));
+    cvm::real const expected = z0 + lam * (tgt - z0);
+    if (!approx_eq(b.z_max_plus[j], expected, 1e-9)) {
+      std::cerr << "fallback " << label << ": expected z_max_plus " << expected
+                << " got " << b.z_max_plus[j] << "\n";
+      fails++;
+    }
+    if (b.contour_resolved[j] != 0) {
+      std::cerr << "fallback " << label << ": contour_resolved should be 0\n";
+      fails++;
+    }
+  };
+  // Moments chosen so all targets stay inside [z_max_min, z_max_max].
+  cvm::real const mean = 0.05, var = 0.0004, msq = var + mean * mean;
+  cvm::real const sigma = std::sqrt(var);
+  // squared metric, d_perp = 1 (jacobianDim 2)
+  run_case(2, true,  mean, msq, 2.0 * beta_dF * mean,               "sq d1");
+  // squared metric, d_perp = 2 (jacobianDim 3)
+  run_case(3, true,  mean, msq, beta_dF * mean,                     "sq d2");
+  // squared metric, non-positive mean -> sigma form
+  run_case(2, true,  0.0,  var, sigma * beta_dF * std::sqrt(2.0),   "sq mean<=0");
+  // distance-like metric, d_perp = 1
+  run_case(2, false, mean, msq, std::sqrt(2.0 * beta_dF * msq),      "lin d1");
+  // unknown dimensionality -> legacy Gaussian expression
+  run_case(0, true,  mean, msq, mean + sigma * std::sqrt(2.0 * beta_dF), "legacy");
+  // restore fixture defaults
+  b.jacobian_dim = 0;
+  b.jacobian_squared_metric = true;
   b.jacobian_factor = 1.5;
   return fails;
 }
@@ -602,6 +671,7 @@ int main(int /*argc*/, char const * /*argv*/[])
   fails += test_find_contour_vanilla(b);           std::cout << "find_contour_vanilla: " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
   fails += test_find_contour_anchored(b);          std::cout << "find_contour_anchored:" << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
   fails += test_jacobian_shift(b);                 std::cout << "jacobian_shift:     " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
+  fails += test_fallback_formula(b);               std::cout << "fallback_formula:   " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
   fails += test_widen_detector(b);                 std::cout << "widen_detector:     " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
   fails += test_zfloor_relax(b);                   std::cout << "zfloor_relax:       " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
   fails += test_zhist_autorange(b);                std::cout << "zhist_autorange:    " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;

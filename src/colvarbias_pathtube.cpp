@@ -15,6 +15,14 @@
 // and the spec at
 //   notes/colvars_implementation_spec.md
 //
+// Revision (Aug 2026, JCP revision): lowerWall defaults to off; jacobianDim
+// defaults to the embedding dimension of the z path colvar (with the metric
+// convention, squared vs distance-like, taken from the component type); the
+// harmonic fallback is z_max = (2 beta dF/d_perp)<dz> for a squared-distance
+// z (see adapt_contour_bin); the floor defaults to the colvars' own reference
+// path and zFloorAdaptive is refused; outputProfileFile reports per bin
+// whether the wall came from the resolved contour or from the fallback.
+//
 // PHASE 1 (this file): class skeleton. All non-trivial methods are
 // stubs returning success / empty streams. Subsequent phases fill in:
 //   P2: init()  + profile loaders + path-file z_floor seed
@@ -82,6 +90,10 @@ bool line_starts_with_keyword(std::string const &line, char const *keyword)
 std::string replace_path_file_keyword(std::string const &component_conf,
                                       std::string const &path_file)
 {
+  // Empty path_file: keep the component's own pathFile (used when the
+  // pathtube probes the z colvar to learn its dimensionality / metric, and
+  // when the floor defaults to the colvar's own reference path).
+  if (path_file.empty()) return component_conf;
   std::istringstream is(component_conf);
   std::ostringstream os;
   std::string line;
@@ -103,6 +115,12 @@ public:
                              std::string const &path_file) = 0;
   virtual int evaluate_reference_frames(std::vector<cvm::real> &values,
                                         colvarmodule *cvmodule) = 0;
+  /// Number of CVs the path is built on = embedding dimension D_eff
+  /// (perpendicular dimensionality d_perp = D_eff - 1).
+  virtual size_t num_path_cvs() const = 0;
+  /// True if the orthogonal coordinate is locally a squared displacement
+  /// (arithmetic path variables), false if it is distance-like (geometric).
+  virtual bool squared_metric() const = 0;
 };
 
 
@@ -128,6 +146,9 @@ public:
     this->get_keyval(conf, "weights", weights, weights);
     return COLVARS_OK;
   }
+
+  size_t num_path_cvs() const override { return this->cv.size(); }
+  bool squared_metric() const override { return true; }
 
   int evaluate_reference_frames(std::vector<cvm::real> &values,
                                 colvarmodule *cvmodule_in) override
@@ -226,6 +247,9 @@ public:
   {
     return path_type::init(replace_path_file_keyword(component_conf, path_file));
   }
+
+  size_t num_path_cvs() const override { return this->cv.size(); }
+  bool squared_metric() const override { return false; }
 
   int evaluate_reference_frames(std::vector<cvm::real> &values,
                                 colvarmodule * /* cvmodule_in */) override
@@ -487,8 +511,16 @@ int colvarbias_pathtube::init(std::string const &conf)
   get_keyval(conf, "outputZFloorProfileFile",
              output_z_floor_profile_file, std::string(""));
 
-  z_floor_active = z_floor_adaptive
-                || !z_floor_profile_file.empty()
+  if (z_floor_adaptive) {
+    return cvmodule->error("Error: pathtube zFloorAdaptive is not supported: "
+                           "the floor z_floor(s) must follow the reference "
+                           "path (zFloorPathFile, or the z colvar's own path "
+                           "by default) or be prescribed (zFloorProfileFile). "
+                           "The harmonic fallback and the Jacobian correction "
+                           "assume an on-path floor.\n",
+                           COLVARS_INPUT_ERROR);
+  }
+  z_floor_active = !z_floor_profile_file.empty()
                 || !z_floor_path_file.empty()
                 || (z_floor_initial != 0.0);
 
@@ -497,7 +529,8 @@ int colvarbias_pathtube::init(std::string const &conf)
   get_keyval(conf, "freezeTube",          frozen,               frozen);
   get_keyval(conf, "adiabaticEnvelope",   adiabatic_envelope,   adiabatic_envelope);
   get_keyval(conf, "lowerWall",           lower_wall,           lower_wall);
-  get_keyval(conf, "jacobianDim",         jacobian_dim,         jacobian_dim);
+  jacobian_dim_given =
+    get_keyval(conf, "jacobianDim",       jacobian_dim,         jacobian_dim);
   get_keyval(conf, "flatPmfWidenAfter",   flat_pmf_widen_after, flat_pmf_widen_after);
   get_keyval(conf, "flatPmfWidenFactor",  flat_pmf_widen_factor, flat_pmf_widen_factor);
   get_keyval(conf, "flatPmfMaxWidens",    flat_pmf_max_widens,  flat_pmf_max_widens);
@@ -576,10 +609,55 @@ int colvarbias_pathtube::init(std::string const &conf)
                            "(flatPmfWidenAfter > 0, flatPmfWidenFactor >= 1, "
                            "flatPmfMaxWidens >= 0).\n", COLVARS_INPUT_ERROR);
 
+  // ---- Probe the z colvar: is it a CV-based path component? ----
+  // If so we learn (i) the embedding dimension D_eff = number of CVs the
+  // path is built on, used as the default jacobianDim, (ii) the metric
+  // convention of z (squared for a*pathCV, distance-like for g*pathCV), and
+  // (iii) that the floor can be evaluated on the colvar's own reference path.
+  bool z_is_path_cv = false;
+  {
+    std::unique_ptr<pathtube_path_evaluator> z_probe =
+      make_path_evaluator(colvars[0], std::string(""), cvmodule);
+    if (z_probe) {
+      z_is_path_cv = true;
+      jacobian_squared_metric = z_probe->squared_metric();
+      size_t const d_eff = z_probe->num_path_cvs();
+      if (!jacobian_dim_given) {
+        jacobian_dim = static_cast<int>(d_eff);
+        cvmodule->log("Pathtube bias \"" + name + "\": jacobianDim not given; "
+                      "using the embedding dimension of the path colvar \"" +
+                      colvars[0]->name + "\", D_eff = " + cvm::to_str(d_eff) +
+                      " (d_perp = " + cvm::to_str(d_eff - 1) + ", " +
+                      (jacobian_squared_metric ? "squared-distance"
+                                               : "distance-like") +
+                      " metric).\n");
+      } else if (jacobian_dim > 0 &&
+                 static_cast<size_t>(jacobian_dim) != d_eff) {
+        cvmodule->log("Warning: pathtube bias \"" + name + "\": jacobianDim = " +
+                      cvm::to_str(jacobian_dim) + " differs from the embedding "
+                      "dimension of the path colvar (" + cvm::to_str(d_eff) +
+                      "); using the given value.\n");
+      }
+    } else if (!jacobian_dim_given && mode == MODE_ADAPTIVE) {
+      cvmodule->log("Warning: pathtube bias \"" + name + "\": jacobianDim not "
+                    "given and the z colvar is not a CV-based path component; "
+                    "the contour will be placed on the uncorrected histogram "
+                    "free energy (jacobianDim = 0). Set jacobianDim to the "
+                    "effective embedding dimension of the path to apply the "
+                    "volume-element correction.\n");
+    }
+  }
+
   // ---- Derived ----
   bin_spacing       = (s_max - s_min) / static_cast<cvm::real>(n_bins);
   sigma             = bin_smoothing * bin_spacing;
-  jacobian_factor   = (3.0 - static_cast<cvm::real>(jacobian_dim)) / 2.0;
+  // Coefficient of the -kT ln(|dz|/dz_ref) term removed from the raw
+  // histogram free energy (see jacobian_shift): for z ~ eps^2 the density
+  // of states in z is z^{(d_perp-2)/2}, giving (3 - D_eff)/2; for z ~ eps it
+  // is z^{d_perp-1}, giving (2 - D_eff).
+  jacobian_factor   = jacobian_squared_metric
+    ? (3.0 - static_cast<cvm::real>(jacobian_dim)) / 2.0
+    : (2.0 - static_cast<cvm::real>(jacobian_dim));
   kT_phys           = kT_target;
 
   // ---- Allocate per-bin arrays ----
@@ -616,6 +694,7 @@ int colvarbias_pathtube::init(std::string const &conf)
 
   // NEW (spec §6): flat-PMF tracking + post-convergence avg envelope.
   contour_fail_streak.assign(n_bins, 0);
+  contour_resolved.assign(n_bins, 0);
   flat_pmf_widen_counter.assign(n_bins, 0);
   z_max_plus_avg.assign(n_bins, z_max_initial);
   z_max_minus_avg.assign(n_bins, z_max_initial);
@@ -652,6 +731,14 @@ int colvarbias_pathtube::init(std::string const &conf)
   } else if (!z_floor_path_file.empty()) {
     error_code |= init_z_floor_from_path_file(z_floor_path_file);
     if (error_code != COLVARS_OK) return error_code;
+  } else if (z_is_path_cv && z_floor_initial == 0.0) {
+    // Default: the floor follows the reference path of the colvars themselves.
+    z_floor_active = true;
+    error_code |= init_z_floor_from_path_file(std::string(""));
+    if (error_code != COLVARS_OK) return error_code;
+    cvmodule->log("Pathtube bias \"" + name + "\": zFloorPathFile not given; "
+                  "z_floor(s) evaluated on the reference path of the path "
+                  "colvars themselves.\n");
   }
 
   // Mode prescribed => mark all bins fully sampled so the ramp is 1.
@@ -1413,7 +1500,15 @@ void colvarbias_pathtube::update_z_hist_range(size_t j)
                                   dz_sq_long[j] / W - mean * mean);
   cvm::real const sd   = std::sqrt(var);
 
-  cvm::real const K = 6.0;
+  // Half-width of the window in units of the sampled sd. Wide enough to
+  // contain the expected contour of a locally harmonic well: for a
+  // squared-distance z with d_perp = 1 the contour lies at
+  // sqrt(2)*beta*dF*sigma from the floor, so raise K accordingly at large
+  // dF targets (K = 6 covers beta*dF <~ 3).
+  cvm::real K = 6.0;
+  if (kT_phys > 0.0 && jacobian_dim >= 2 && jacobian_squared_metric) {
+    K = std::max(K, std::sqrt(2.0) * (z_max_dF_target / kT_phys) + 2.0);
+  }
   cvm::real lo, hi;
   if (anchored) {
     // Contour is referenced to the tube center (dz=0): center the window on 0
@@ -1465,9 +1560,37 @@ void colvarbias_pathtube::adapt_contour_bin(size_t j)
                        dz_sq_long[j] / W_long - mean_dz * mean_dz);
   }
   cvm::real const sigma_dz  = std::sqrt(var_dz);
+  cvm::real const msq_dz    = (W_long > 0.0) ? (dz_sq_long[j] / W_long) : 0.0;
+  cvm::real const beta_dF   = (kT_phys > 0.0) ? (z_max_dF_target / kT_phys) : 0.0;
+
+  // Harmonic fallback for the upper wall, used only while the histogram does
+  // not resolve the contour. For a locally harmonic well of perpendicular
+  // dimensionality d_perp = D_eff - 1 with dz measured from the on-path floor:
+  //  * squared-distance z (a*pathCV, z ~ eps^2): beta*kappa*eps^2 is chi^2 with
+  //    d_perp d.o.f., so <dz> = c d_perp/(beta kappa) while the contour sits at
+  //    dz = 2 c dF/kappa  =>  z_max = (2 beta dF / d_perp) <dz>
+  //                                = sigma_dz * beta dF * sqrt(2/d_perp);
+  //  * distance-like z (g*pathCV, z ~ eps): <dz^2> = d_perp/(beta kappa) and
+  //    the contour sits at eps_max = sqrt(2 dF/kappa)
+  //                                => z_max = sqrt(2 beta dF <dz^2> / d_perp).
+  // Both are linear/sqrt in beta*dF, unlike the Gaussian expression
+  // sigma*sqrt(2 beta dF), which is only appropriate for a coordinate that is
+  // itself Gaussian; that legacy form is kept when the dimensionality is
+  // unknown (jacobianDim = 0) and for the (rarely used) lower wall.
   cvm::real const gauss_half = (kT_phys > 0.0)
-    ? sigma_dz * std::sqrt(2.0 * z_max_dF_target / kT_phys)
+    ? sigma_dz * std::sqrt(2.0 * beta_dF)
     : sigma_dz;
+  cvm::real fallback_plus = mean_dz + gauss_half;
+  if (jacobian_dim >= 2 && kT_phys > 0.0) {
+    cvm::real const d_perp = static_cast<cvm::real>(jacobian_dim - 1);
+    if (jacobian_squared_metric) {
+      fallback_plus = (mean_dz > 0.0)
+        ? (2.0 * beta_dF / d_perp) * mean_dz
+        : sigma_dz * beta_dF * std::sqrt(2.0 / d_perp);
+    } else {
+      fallback_plus = std::sqrt(2.0 * beta_dF * msq_dz / d_perp);
+    }
+  }
 
   cvm::real const beta = (kT_phys > 0.0) ? (1.0 / kT_phys) : 0.0;
   cvm::real z_plus_raw  = 0.0;
@@ -1476,8 +1599,11 @@ void colvarbias_pathtube::adapt_contour_bin(size_t j)
   bool const have_minus = find_contour_side(z_hist[j], beta, -1, j, z_minus_raw);
 
   bool const flat_side = (!have_plus) && (!have_minus);
-  cvm::real const z_plus  = have_plus  ? z_plus_raw  : (mean_dz + gauss_half);
+  cvm::real const z_plus  = have_plus  ? z_plus_raw  : fallback_plus;
   cvm::real const z_minus = have_minus ? z_minus_raw : (mean_dz - gauss_half);
+  // Bookkeeping for the profile output: was the upper wall of this bin set
+  // from the resolved histogram contour (1) or from the fallback (0)?
+  if (j < contour_resolved.size()) contour_resolved[j] = have_plus ? 1 : 0;
 
   cvm::real tgt_plus  = std::max(z_max_min, std::min(z_max_max,  z_plus));
   cvm::real tgt_minus = std::max(z_max_min, std::min(z_max_max, -z_minus));
@@ -1540,7 +1666,7 @@ int colvarbias_pathtube::write_profile_file()
   os.setf(std::ios::scientific, std::ios::floatfield);
   os << "# step "    << cvmodule->step_absolute() << "\n";
   os << "# columns:  i  s_center  Nsamp  z_max_plus  z_max_minus  z_floor"
-        "  z_max_plus_avg  z_max_minus_avg\n";
+        "  z_max_plus_avg  z_max_minus_avg  contour_resolved\n";
   for (size_t j = 0; j < n_bins; j++) {
     os << j << " "
        << std::setprecision(8)  << bin_center(j)        << " "
@@ -1549,7 +1675,8 @@ int colvarbias_pathtube::write_profile_file()
        << std::setprecision(17) << z_max_minus[j]       << " "
        << std::setprecision(17) << z_floor_bin[j]       << " "
        << std::setprecision(17) << z_max_plus_avg[j]    << " "
-       << std::setprecision(17) << z_max_minus_avg[j]   << "\n";
+       << std::setprecision(17) << z_max_minus_avg[j]   << " "
+       << (contour_resolved.size() > j ? contour_resolved[j] : 0) << "\n";
   }
   cvmodule->proxy->flush_output_stream(output_profile_file);
   cvmodule->proxy->close_output_stream(output_profile_file);
@@ -1798,6 +1925,10 @@ int colvarbias_pathtube::init_z_floor_from_path_file(std::string const &fname)
   // Build a path evaluator for each of (z, s). Both colvars must use one
   // of aspathCV / azpathCV / gspathCV / gzpathCV so we can replay the
   // reference path frames through their own value-computation logic.
+  // An empty fname means "the colvars' own reference path".
+  std::string const path_label = fname.empty()
+    ? std::string("(the path colvars' own reference path)")
+    : ("\"" + fname + "\"");
   std::unique_ptr<pathtube_path_evaluator> z_eval =
     make_path_evaluator(colvars[0], fname, cvmodule);
   if (!z_eval) {
@@ -1822,13 +1953,13 @@ int colvarbias_pathtube::init_z_floor_from_path_file(std::string const &fname)
   if (error_code != COLVARS_OK) return error_code;
 
   if (z_values.size() != s_values.size()) {
-    return cvmodule->error("Error: pathtube zFloorPathFile \"" + fname +
-                           "\" produced different numbers of z and s "
+    return cvmodule->error("Error: pathtube z_floor path " + path_label +
+                           " produced different numbers of z and s "
                            "samples.\n", COLVARS_INPUT_ERROR);
   }
   if (s_values.size() < 2) {
-    return cvmodule->error("Error: pathtube zFloorPathFile \"" + fname +
-                           "\" must yield at least 2 path samples.\n",
+    return cvmodule->error("Error: pathtube z_floor path " + path_label +
+                           " must yield at least 2 path samples.\n",
                            COLVARS_INPUT_ERROR);
   }
 
@@ -1842,8 +1973,8 @@ int colvarbias_pathtube::init_z_floor_from_path_file(std::string const &fname)
   z_sorted.reserve(order.size());
   for (size_t idx : order) {
     if (!s_sorted.empty() && !(s_values[idx] > s_sorted.back())) {
-      return cvmodule->error("Error: pathtube zFloorPathFile \"" + fname +
-                             "\" produced non-increasing s values.\n",
+      return cvmodule->error("Error: pathtube z_floor path " + path_label +
+                             " produced non-increasing s values.\n",
                              COLVARS_INPUT_ERROR);
     }
     s_sorted.push_back(s_values[idx]);
@@ -1867,7 +1998,7 @@ int colvarbias_pathtube::init_z_floor_from_path_file(std::string const &fname)
   z_floor_bin = z_floor_ref_bin;
 
   cvmodule->log("Pathtube bias \"" + name + "\" initialized z_floor from "
-                "zFloorPathFile \"" + fname + "\" (" +
+                "the reference path " + path_label + " (" +
                 cvm::to_str(s_sorted.size()) + " samples).\n");
   return COLVARS_OK;
 }

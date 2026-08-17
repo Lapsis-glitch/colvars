@@ -1,0 +1,86 @@
+# Functional test for colvarbias_pathtube with arithmetic path CVs
+# (aspathCV / azpathCV) built on two backbone dihedrals of the da.xyz
+# trajectory: exercises the automatic jacobianDim default (embedding
+# dimension of the path = 2), the default on-path floor (evaluated on the
+# colvars' own reference path), the upper-wall-only default, and the
+# harmonic fallback of the contour engine.
+colvarsTrajFrequency 1
+colvarsRestartFrequency 5
+indexFile index.ndx
+
+colvar {
+    name z
+    width 100.0
+    outputAppliedForce on
+    azpathCV {
+        pathFile pathtube_azpath_path.txt
+        weights { 0.7071068 0.7071068 }
+        dihedral {
+            name phi
+            group1 { indexGroup group1 }
+            group2 { indexGroup group2 }
+            group3 { indexGroup group3 }
+            group4 { indexGroup group4 }
+        }
+        dihedral {
+            name psi
+            group1 { indexGroup group2 }
+            group2 { indexGroup group3 }
+            group3 { indexGroup group4 }
+            group4 { indexGroup group5 }
+        }
+    }
+}
+
+colvar {
+    name s
+    width 0.05
+    lowerBoundary 0.0
+    upperBoundary 1.0
+    outputAppliedForce on
+    aspathCV {
+        pathFile pathtube_azpath_path.txt
+        weights { 0.7071068 0.7071068 }
+        dihedral {
+            name phi
+            group1 { indexGroup group1 }
+            group2 { indexGroup group2 }
+            group3 { indexGroup group3 }
+            group4 { indexGroup group4 }
+        }
+        dihedral {
+            name psi
+            group1 { indexGroup group2 }
+            group2 { indexGroup group3 }
+            group3 { indexGroup group4 }
+            group4 { indexGroup group5 }
+        }
+    }
+}
+
+pathtube {
+    name tube
+    colvars         z s
+    mode            adaptive
+    zMaxAsymmetric  yes
+
+    forceConstant   0.001
+    nBins           10
+    sRange          0.0 1.0
+    binSmoothing    1.0
+
+    zMaxInitial     100.0
+    zMaxMin         10.0
+    zMaxMax         5000.0
+
+    zMaxFreeEnergyTarget 0.6
+    adaptStride     2
+    adaptRelaxTime  2
+    nZHistBins      20
+    zHistAutoRange  on
+    minSamples      0.2
+    fullSamples     0.4
+
+    outputProfileFile      tube.profile
+    outputProfileFreq      2
+}

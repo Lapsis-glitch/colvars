@@ -65,6 +65,7 @@ pathtube {
     zFloorInitial   0.0
 
     jacobianDim     2
+    lowerWall       on   # keep legacy behavior for the reference outputs
     anchored        no
     freezeTube      yes
 

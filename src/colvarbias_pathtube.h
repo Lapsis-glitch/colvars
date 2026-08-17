@@ -122,7 +122,7 @@ protected:
   /// uniform [-1.5*zMaxMax, +1.5*zMaxMax] so behavior is unchanged.
   /// With zHistAutoRange on, each bin re-ranges to follow its own dz data
   /// ([mean_dz +/- 6 sigma_dz]), fully decoupled from zMaxMax.
-  bool                   z_hist_auto_range = false;
+  bool                   z_hist_auto_range = true;
   std::vector<cvm::real> z_hist_lo;
   std::vector<cvm::real> z_hist_bin_width;
 
@@ -132,7 +132,7 @@ protected:
 
   // ---- z_floor ----
   bool        z_floor_active     = false;  ///< true if any z_floor-related keyword set or adaptive.
-  bool        z_floor_adaptive   = true;
+  bool        z_floor_adaptive   = false;
   cvm::real   z_floor_initial    = 0.0;
   cvm::real   z_floor_relax_time = 5000.0;
   std::string z_floor_profile_file;
@@ -152,14 +152,29 @@ protected:
   /// left free below the floor; only the upper wall acts/adapts. Correct for
   /// one-sided perpendicular coordinates (azpathCV/aspathCV), where z is
   /// unbounded below and the floor is ~its most-negative reachable value.
-  bool      lower_wall           = true;
+  bool      lower_wall           = false;
+  /// Embedding dimension D_eff of the path (= number of CVs the path is built
+  /// on; d_perp = D_eff - 1). 0 = no Jacobian correction. If the keyword is
+  /// absent, init() sets it automatically from the z colvar when that colvar
+  /// is a CV-based path component (aspathCV/azpathCV/gspathCV/gzpathCV);
+  /// otherwise it stays 0 and a warning is issued.
   int       jacobian_dim         = 0;
+  /// True if jacobianDim was given explicitly in the config.
+  bool      jacobian_dim_given   = false;
+  /// Metric convention of z: true for the arithmetic path variables (z is
+  /// locally a squared displacement, z ~ eps^2), false for the geometric ones
+  /// (z ~ eps). Set from the z colvar's component type at init; assumed
+  /// squared when it cannot be determined.
+  bool      jacobian_squared_metric = true;
   int       flat_pmf_widen_after = 5;
   cvm::real flat_pmf_widen_factor = 1.5;
   int       flat_pmf_max_widens  = 3;
 
   // ---- Derived from jacobian_dim (set in init) ----
-  cvm::real jacobian_factor = 0.0;   ///< = (3 - jacobian_dim) / 2.
+  /// Coefficient of the -kT ln(|dz|/dz_ref) term subtracted from the raw
+  /// histogram free energy: (3 - D_eff)/2 for a squared-distance z,
+  /// (2 - D_eff) for a distance-like z.
+  cvm::real jacobian_factor = 0.0;
   /// Per-bin jacobian dz reference (= 0.25 * z_hist_bin_width[j]) is now
   /// computed locally where needed, since the bin width is per-s-bin.
 
@@ -210,6 +225,11 @@ protected:
 
   // ---- NEW: spec §6 per-bin state ----
   std::vector<int32_t>   contour_fail_streak;     ///< [§6.4]
+  /// Diagnostic: 1 if the last update of bin j placed the upper wall on the
+  /// resolved histogram contour, 0 if it used the harmonic fallback (or the
+  /// bin has not been updated yet). Not part of the state (recomputed at
+  /// the next update); reported in outputProfileFile.
+  std::vector<int32_t>   contour_resolved;
   std::vector<int32_t>   flat_pmf_widen_counter;  ///< [§6.4]
   std::vector<cvm::real> z_max_plus_avg;          ///< [§6.5] output-only
   std::vector<cvm::real> z_max_minus_avg;         ///< [§6.5] output-only
