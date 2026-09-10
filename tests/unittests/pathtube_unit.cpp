@@ -19,6 +19,7 @@
 #include <cstdint>
 #include <iostream>
 #include <fstream>
+#include <iterator>
 #include <sstream>
 #include <string>
 #include <vector>
@@ -41,6 +42,7 @@ public:
   using colvarbias_pathtube::find_contour_side;
   using colvarbias_pathtube::jacobian_shift;
   using colvarbias_pathtube::adapt_contour_bin;
+  using colvarbias_pathtube::hist_refilling;
   using colvarbias_pathtube::update_z_floor_bin;
   using colvarbias_pathtube::bin_center;
   using colvarbias_pathtube::z_bin_of;
@@ -65,6 +67,8 @@ public:
   using colvarbias_pathtube::update_z_hist_range;
   using colvarbias_pathtube::output_2d_pmf_file;
   using colvarbias_pathtube::write_2d_pmf_file;
+  using colvarbias_pathtube::emit_history_row;
+  using colvarbias_pathtube::emit_eval_row;
   using colvarbias_pathtube::n_min;
   using colvarbias_pathtube::n_full;
   using colvarbias_pathtube::adapt_stride;
@@ -73,6 +77,8 @@ public:
   using colvarbias_pathtube::z_floor_adaptive;
   using colvarbias_pathtube::z_max_asymmetric;
   using colvarbias_pathtube::anchored;
+  using colvarbias_pathtube::anchored_band;
+  using colvarbias_pathtube::anchor_min_fraction;
   using colvarbias_pathtube::frozen;
   using colvarbias_pathtube::lower_wall;
   using colvarbias_pathtube::contour_resolved;
@@ -108,6 +114,10 @@ public:
   using colvarbias_pathtube::z_max_plus_avg;
   using colvarbias_pathtube::z_max_minus_avg;
   using colvarbias_pathtube::z_max_avg_weight;
+  using colvarbias_pathtube::state_format_version;
+  using colvarbias_pathtube::output_history_file;
+  using colvarbias_pathtube::output_eval_file;
+  using colvarbias_pathtube::z_max_snapshots;
 };
 
 
@@ -485,6 +495,7 @@ int test_state_roundtrip(colvarmodule *cvmod)
   pathtube_test b(cvmod, "tube_b");
   configure_default(a);
   configure_default(b);
+  b.state_format_version = 2;
 
   // Populate a with arbitrary state.
   for (size_t j = 0; j < a.n_bins; j++) {
@@ -505,12 +516,18 @@ int test_state_roundtrip(colvarmodule *cvmod)
     a.z_max_plus_avg[j]        = 0.16 + 0.0007 * j;
     a.z_max_minus_avg[j]       = 0.14 + 0.0009 * j;
     a.z_max_avg_weight[j]      = 100.0 * j;
+    a.z_hist_lo[j]             = -0.75 + 0.01 * j;
+    a.z_hist_bin_width[j]      = 0.01 + 0.0001 * j;
     for (size_t k = 0; k < a.n_z_hist_bins; k++) {
       a.z_hist[j][k] = 1.0 + 0.01 * (j + k);
     }
   }
   a.wall_hits_window  = 4242;
   a.total_hits_window = 9999;
+  a.z_max_snapshots.assign(3, std::vector<cvm::real>(a.n_bins, 0.0));
+  for (size_t k = 0; k < a.z_max_snapshots.size(); k++)
+    for (size_t j = 0; j < a.n_bins; j++)
+      a.z_max_snapshots[k][j] = 0.1 + 0.01 * k + 0.001 * j;
 
   cvm::memory_stream buf(1L << 24);
   if (!a.write_state_data(buf)) {
@@ -546,12 +563,112 @@ int test_state_roundtrip(colvarmodule *cvmod)
     if (a.z_max_plus_avg[j]        != b.z_max_plus_avg[j])         { std::cerr << "avg+ mismatch j=" << j << "\n"; fails++; }
     if (a.z_max_minus_avg[j]       != b.z_max_minus_avg[j])        { std::cerr << "avg- mismatch j=" << j << "\n"; fails++; }
     if (a.z_max_avg_weight[j]      != b.z_max_avg_weight[j])       { std::cerr << "avg_weight mismatch j=" << j << "\n"; fails++; }
+    if (a.z_hist_lo[j]             != b.z_hist_lo[j])              { std::cerr << "z_hist_lo mismatch j=" << j << "\n"; fails++; }
+    if (a.z_hist_bin_width[j]      != b.z_hist_bin_width[j])       { std::cerr << "z_hist_bin_width mismatch j=" << j << "\n"; fails++; }
     for (size_t k = 0; k < a.n_z_hist_bins; k++) {
       if (a.z_hist[j][k] != b.z_hist[j][k]) { std::cerr << "z_hist[" << j << "][" << k << "] mismatch\n"; fails++; break; }
     }
   }
   if (a.wall_hits_window  != b.wall_hits_window)  { std::cerr << "wall_hits mismatch\n"; fails++; }
   if (a.total_hits_window != b.total_hits_window) { std::cerr << "total_hits mismatch\n"; fails++; }
+  if (a.z_max_snapshots != b.z_max_snapshots)      { std::cerr << "evaluation snapshots mismatch\n"; fails++; }
+  return fails;
+}
+
+
+int test_text_state_geometry(colvarmodule *cvmod)
+{
+  pathtube_test a(cvmod, "tube_text_a");
+  pathtube_test b(cvmod, "tube_text_b");
+  configure_default(a);
+  configure_default(b);
+  b.state_format_version = 2;
+
+  for (size_t j = 0; j < a.n_bins; j++) {
+    a.z_hist_lo[j]        = -1.25 + 0.02 * j;
+    a.z_hist_bin_width[j] = 0.015 + 0.0002 * j;
+    a.dz_weight_long[j]   = 100.0 + j;
+    a.dz_sum_long[j]      = 2.0 * j;
+    a.dz_sq_long[j]       = 3.0 * j;
+    for (size_t k = 0; k < a.n_z_hist_bins; k++) {
+      a.z_hist[j][k] = 0.5 + 0.01 * j + 0.001 * k;
+    }
+  }
+  a.z_max_snapshots.assign(2, std::vector<cvm::real>(a.n_bins, 0.25));
+
+  std::stringstream state;
+  a.write_state_data(state);
+  b.read_state_data(state);
+
+  int fails = 0;
+  for (size_t j = 0; j < a.n_bins; j++) {
+    if (a.z_hist_lo[j] != b.z_hist_lo[j]) {
+      std::cerr << "text z_hist_lo mismatch j=" << j << "\n";
+      fails++;
+    }
+    if (a.z_hist_bin_width[j] != b.z_hist_bin_width[j]) {
+      std::cerr << "text z_hist_bin_width mismatch j=" << j << "\n";
+      fails++;
+    }
+    for (size_t k = 0; k < a.n_z_hist_bins; k++) {
+      if (a.z_hist[j][k] != b.z_hist[j][k]) {
+        std::cerr << "text z_hist mismatch j=" << j << " k=" << k << "\n";
+        fails++;
+        break;
+      }
+    }
+  }
+  if (a.z_max_snapshots != b.z_max_snapshots) {
+    std::cerr << "text evaluation snapshots mismatch\n";
+    fails++;
+  }
+  return fails;
+}
+
+
+int test_diagnostic_outputs(colvarmodule *cvmod)
+{
+  pathtube_test b(cvmod, "tube_diag");
+  configure_default(b);
+  std::fill(b.n_samp.begin(), b.n_samp.end(), b.n_full);
+  std::fill(b.dz_sq_window.begin(), b.dz_sq_window.end(), 4.0);
+  std::fill(b.dz_weight_window.begin(), b.dz_weight_window.end(), 2.0);
+  b.wall_hits_window = 2;
+  b.total_hits_window = 10;
+  b.output_history_file = "/tmp/pathtube_history_unit.dat";
+  b.output_eval_file = "/tmp/pathtube_eval_unit.dat";
+
+  std::vector<cvm::real> snap;
+  int fails = 0;
+  if (b.emit_history_row(&snap) != COLVARS_OK || snap.size() != b.n_bins) {
+    std::cerr << "history output failed\n";
+    fails++;
+  }
+  std::ifstream history(b.output_history_file);
+  std::string history_text((std::istreambuf_iterator<char>(history)),
+                           std::istreambuf_iterator<char>());
+  if (history_text.find("mean_zMaxPlus") == std::string::npos) {
+    std::cerr << "history output missing header/data\n";
+    fails++;
+  }
+
+  for (size_t k = 0; k < 4; k++) {
+    std::vector<cvm::real> row(b.n_bins, b.z_max_initial);
+    for (size_t j = 0; j < b.n_bins; j++) row[j] += 1.0e-4 * k * j;
+    b.z_max_snapshots.push_back(row);
+  }
+  if (b.emit_eval_row() != COLVARS_OK) {
+    std::cerr << "evaluation output failed\n";
+    fails++;
+  }
+  std::ifstream eval(b.output_eval_file);
+  std::string eval_text((std::istreambuf_iterator<char>(eval)),
+                        std::istreambuf_iterator<char>());
+  if (eval_text.find("two_half_RMSE") == std::string::npos ||
+      eval_text.find("eff_n_snap") == std::string::npos) {
+    std::cerr << "evaluation output missing header/data\n";
+    fails++;
+  }
   return fails;
 }
 
@@ -656,6 +773,227 @@ int test_2d_pmf_output(pathtube_test &b)
 }
 
 
+int test_jacobian_shift_anchored(pathtube_test &b)
+{
+  // Anchored: the Jacobian reference is the anchor bin's reference
+  // (jac_dz_ref), independent of where the histogram peak sits.
+  int fails = 0;
+  size_t const j = 9;
+  std::fill(b.z_hist[j].begin(), b.z_hist[j].end(), 0.0);
+  b.z_hist[j][40] = 1.0;                                   // far-off peak
+  cvm::real const jac_dz_ref = 0.25 * b.z_hist_bin_width[j];
+  b.jacobian_dim = 2;
+  b.jacobian_factor = (3.0 - b.jacobian_dim) / 2.0;
+  b.anchored = true;
+  cvm::real const dz_test = 0.05;
+  cvm::real const dz_abs  = std::max(std::fabs(dz_test), jac_dz_ref);
+  cvm::real const expected = 0.5 * b.kT_phys * std::log(dz_abs / jac_dz_ref);
+  if (!approx_eq(b.jacobian_shift(j, dz_test), expected, 1e-12)) { std::cerr << "anchored jac ref mismatch\n"; fails++; }
+  // At the anchor reference distance the shift is zero.
+  if (!approx_eq(b.jacobian_shift(j, jac_dz_ref), 0.0, 1e-12))   { std::cerr << "anchored jac ref not zero\n"; fails++; }
+  b.anchored = false;
+  b.jacobian_dim = 0;
+  b.jacobian_factor = (3.0 - b.jacobian_dim) / 2.0;
+  return fails;
+}
+
+int test_refill_gate(pathtube_test &b)
+{
+  // A column whose binned histogram holds less than minSamples of weight
+  // (e.g. just zeroed by a re-range) must not adapt its wall.
+  int fails = 0;
+  size_t const j = 5;
+  std::fill(b.z_hist[j].begin(), b.z_hist[j].end(), 0.0);
+  b.z_hist[j][30] = 0.5 * b.n_min;                         // sparse: below minSamples
+  if (b.hist_refilling.size() < b.n_bins) b.hist_refilling.assign(b.n_bins, 0);
+  b.hist_refilling[j] = 1;                                 // zeroed by a re-range
+  b.dz_weight_long[j] = 10.0 * b.n_min;                    // moments say "enough data"
+  cvm::real const before = 1.234;
+  b.z_max_plus[j] = before;
+  b.adapt_contour_bin(j);
+  if (!approx_eq(b.z_max_plus[j], before, 1e-15)) { std::cerr << "refill gate did not hold the wall\n"; fails++; }
+  // Once refilled past minSamples the column adapts again.
+  b.z_hist[j][30] = 2.0 * b.n_min;
+  b.adapt_contour_bin(j);
+  if (approx_eq(b.z_max_plus[j], before, 1e-15)) { std::cerr << "refilled column did not adapt\n"; fails++; }
+  if (b.hist_refilling[j]) { std::cerr << "refill flag not cleared\n"; fails++; }
+  return fails;
+}
+
+int test_rebin_conserves(pathtube_test &b)
+{
+  // Overlap re-binning: total weight conserved and the mean preserved to
+  // within a fraction of a bin when the window is re-sized.
+  int fails = 0;
+  size_t const j = 3;
+  bool const saved_auto = b.z_hist_auto_range; b.z_hist_auto_range = true;
+  // Fill a Gaussian into the current window.
+  cvm::real const w0 = b.z_hist_bin_width[j], lo0 = b.z_hist_lo[j];
+  std::fill(b.z_hist[j].begin(), b.z_hist[j].end(), 0.0);
+  cvm::real sum0 = 0.0, m0 = 0.0;
+  for (size_t k = 0; k < b.n_z_hist_bins; k++) {
+    cvm::real const dz = b.z_bin_center(k, j);
+    cvm::real const h = 100.0 * std::exp(-0.5 * dz * dz / (0.05 * 0.05));
+    b.z_hist[j][k] = h; sum0 += h; m0 += h * dz;
+  }
+  m0 /= sum0;
+  // Moments implying a window ~3x narrower than the current one -> re-range.
+  cvm::real const W = 10.0 * b.n_min;
+  cvm::real const half_new = 0.5 * b.n_z_hist_bins * w0 / 3.0;
+  cvm::real const sd = half_new / 6.0;            // K = 6 for jacobian_dim 0
+  b.dz_weight_long[j] = W; b.dz_sum_long[j] = 0.0; b.dz_sq_long[j] = W * sd * sd;
+  b.update_z_hist_range(j);
+  if (approx_eq(b.z_hist_bin_width[j], w0, 1e-12)) { std::cerr << "rebin: window did not change\n"; fails++; }
+  cvm::real sum1 = 0.0, m1 = 0.0, inwin = 0.0;
+  for (size_t k = 0; k < b.n_z_hist_bins; k++) { sum1 += b.z_hist[j][k]; m1 += b.z_hist[j][k] * b.z_bin_center(k, j); }
+  m1 /= (sum1 > 0 ? sum1 : 1.0);
+  // Weight that lay inside the new window before re-binning.
+  cvm::real const nlo = b.z_hist_lo[j], nhi = nlo + b.n_z_hist_bins * b.z_hist_bin_width[j];
+  for (size_t k = 0; k < b.n_z_hist_bins; k++) {
+    cvm::real const dz = lo0 + (k + 0.5) * w0;
+    if (dz >= nlo && dz < nhi) inwin += 100.0 * std::exp(-0.5 * dz * dz / (0.05 * 0.05));
+  }
+  if (!approx_eq(sum1, inwin, 0.02 * inwin)) { std::cerr << "rebin: weight not conserved " << sum1 << " vs " << inwin << "\n"; fails++; }
+  if (!approx_eq(m1, m0, w0))                { std::cerr << "rebin: mean moved " << m1 << " vs " << m0 << "\n"; fails++; }
+  b.z_hist_auto_range = saved_auto;
+  return fails;
+}
+
+int test_anchored_band(pathtube_test &b)
+{
+  // Off-path well: density peaks at dz = +0.20 (far from the anchor at 0),
+  // so F_hat DROPS from the anchor outward. Band: wall where F_hat(dz)-F_hat(0)
+  // = -dF (descending side, close in). Legacy one-sided: wall on the far rise.
+  int fails = 0;
+  size_t const j = 8;
+  cvm::real const peak = 0.20, sig = 0.05;
+  for (size_t k = 0; k < b.n_z_hist_bins; k++) {
+    cvm::real const dz = b.z_bin_center(k, j);
+    cvm::real const arg = (dz - peak) / sig;
+    b.z_hist[j][k] = 1000.0 * std::exp(-0.5 * arg * arg) + 1e-3;
+  }
+  b.jacobian_dim = 0; b.jacobian_factor = (3.0 - b.jacobian_dim) / 2.0;
+  b.anchored = true;
+  cvm::real z_band = 0.0, z_legacy = 0.0;
+  b.anchored_band = true;  bool const ok_b = b.find_contour_side(b.z_hist[j], 1.0 / b.kT_phys, +1, j, z_band);
+  b.anchored_band = false; bool const ok_l = b.find_contour_side(b.z_hist[j], 1.0 / b.kT_phys, +1, j, z_legacy);
+  if (!ok_b || !ok_l) { std::cerr << "anchored band: contour not found\n"; fails++; }
+  // F(dz)-F(0) = (kT/2 sig^2)((dz-peak)^2 - peak^2); band crossing at -dF:
+  // (dz-peak)^2 = peak^2 - 2 dF sig^2/kT, descending branch dz < peak.
+  cvm::real const q = peak * peak - 2.0 * b.z_max_dF_target * sig * sig / b.kT_phys;
+  cvm::real const expect_band = peak - std::sqrt(q);
+  cvm::real const tol = 1.5 * b.z_hist_bin_width[j];
+  if (ok_b && !approx_eq(z_band, expect_band, tol)) { std::cerr << "band crossing " << z_band << " vs " << expect_band << "\n"; fails++; }
+  if (ok_l && !(z_legacy > peak))                  { std::cerr << "legacy crossing not beyond the peak: " << z_legacy << "\n"; fails++; }
+  b.anchored = false; b.anchored_band = true;
+  return fails;
+}
+
+int test_anchor_tie_guard_jacobian(pathtube_test &b)
+{
+  // dz = 0 exactly on a bin edge (symmetric window), radial data (dz >= 0
+  // only): (a) the anchor must resolve to the populated [0, w] bin, not the
+  // dead [-w, 0] bin; (b) an empty anchor bin falls back to the peak walk;
+  // (c) with a Jacobian correction the crossing is measured from
+  // F_hat(anchor) = 0.
+  int fails = 0;
+  size_t const j = 9;
+  cvm::real const w = 0.005;
+  b.z_hist_bin_width[j] = w;
+  b.z_hist_lo[j] = -0.5 * w * static_cast<cvm::real>(b.n_z_hist_bins);  // edge at 0
+  cvm::real const kT = b.kT_phys;
+  cvm::real const L  = 0.05;                       // exp decay length in dz
+  auto fill = [&](bool jac_like) {
+    for (size_t k = 0; k < b.n_z_hist_bins; k++) {
+      cvm::real const dz = b.z_bin_center(k, j);
+      if (dz < 0.0) { b.z_hist[j][k] = 0.0; continue; }
+      cvm::real h = 1000.0 * std::exp(-dz / L);
+      if (jac_like) h *= std::sqrt(dz / (0.25 * w)); // d_perp = 3 volume element
+      b.z_hist[j][k] = h;
+    }
+  };
+  cvm::real const dz_a = 0.5 * w;                  // centre of the [0, w] bin
+  cvm::real const tol  = 1.5 * w;
+  cvm::real z_plus = 0.0;
+
+  // (a) tie-break: anchored band on a raw exponential, no Jacobian.
+  b.anchored = true; b.anchored_band = true; b.jacobian_dim = 0;
+  fill(false);
+  bool ok = b.find_contour_side(b.z_hist[j], 1.0 / kT, +1, j, z_plus);
+  cvm::real const expected = dz_a + L * b.z_max_dF_target / kT;
+  if (!ok) { std::cerr << "anchor tie: contour not found\n"; fails++; }
+  else if (!approx_eq(z_plus, expected, tol)) {
+    std::cerr << "anchor tie: +crossing " << z_plus << " vs " << expected << " (collapsed?)\n"; fails++;
+  }
+
+  // (b) guard: empty anchor bin -> legacy peak walk (same answer as unanchored).
+  fill(false);
+  size_t const k0 = static_cast<size_t>(std::floor((0.0 - b.z_hist_lo[j]) / w + 1.0e-6));
+  b.z_hist[j][k0] = 1.0e-9;
+  cvm::real z_guard = 0.0, z_legacy = 0.0;
+  bool const okg = b.find_contour_side(b.z_hist[j], 1.0 / kT, +1, j, z_guard);
+  b.anchored = false;
+  bool const okl = b.find_contour_side(b.z_hist[j], 1.0 / kT, +1, j, z_legacy);
+  b.anchored = true;
+  if (!okg || !okl) { std::cerr << "anchor guard: contour not found\n"; fails++; }
+  else if (!approx_eq(z_guard, z_legacy, 1.0e-9)) {
+    std::cerr << "anchor guard: " << z_guard << " vs legacy " << z_legacy << "\n"; fails++;
+  }
+
+  // (c) Jacobian referenced at the anchor: H ~ sqrt(dz) * exp(-dz/L),
+  // jacobianDim 4 (squared metric, factor -1/2) => corrected F_hat is
+  // exactly kT*(dz - dz_a)/L, same crossing as (a).
+  b.jacobian_dim = 4; b.jacobian_squared_metric = true;
+  b.jacobian_factor = (3.0 - static_cast<cvm::real>(b.jacobian_dim)) / 2.0;
+  fill(true);
+  ok = b.find_contour_side(b.z_hist[j], 1.0 / kT, +1, j, z_plus);
+  if (!ok) { std::cerr << "anchor jacobian: contour not found\n"; fails++; }
+  else if (!approx_eq(z_plus, expected, tol)) {
+    std::cerr << "anchor jacobian: +crossing " << z_plus << " vs " << expected << "\n"; fails++;
+  }
+  b.jacobian_dim = 0; b.jacobian_factor = 1.5; b.anchored = false;
+  return fails;
+}
+
+int test_anchor_bin_integral_dperp1(pathtube_test &b)
+{
+  // d_perp = 1 (jacobianDim 2, squared metric, factor +1/2): the density in
+  // dz ~ eps^2 is dz^{-1/2} exp(-dz/L). Fill the histogram with BIN-INTEGRATED
+  // counts (as a real histogram is): int_0^z t^{-1/2} e^{-t/L} dt =
+  // sqrt(pi L) erf(sqrt(z/L)). The corrected F_hat is kT dz/L, so the band
+  // must cross dF* at dz = L dF*/kT measured from the true path level.
+  // Referencing the anchor Jacobian at the bin centre instead puts the
+  // crossing at L (dF* - kT/2 ln 2)/kT (27 Aug 2026 defect).
+  int fails = 0;
+  size_t const j = 9;
+  cvm::real const w = 0.005;
+  b.z_hist_bin_width[j] = w;
+  b.z_hist_lo[j] = -0.5 * w * static_cast<cvm::real>(b.n_z_hist_bins);  // edge at 0
+  cvm::real const kT = b.kT_phys;
+  cvm::real const L  = 0.05;
+  auto cum = [&](cvm::real z) { return std::sqrt(M_PI * L) * std::erf(std::sqrt(z / L)); };
+  for (size_t k = 0; k < b.n_z_hist_bins; k++) {
+    cvm::real const lo = b.z_hist_lo[j] + static_cast<cvm::real>(k) * w;
+    cvm::real const hi = lo + w;
+    if (hi <= 0.0) { b.z_hist[j][k] = 0.0; continue; }
+    b.z_hist[j][k] = 1.0e4 * (cum(hi) - cum(std::max(lo, 0.0)));
+  }
+  b.anchored = true; b.anchored_band = true;
+  b.jacobian_dim = 2; b.jacobian_squared_metric = true;
+  b.jacobian_factor = (3.0 - static_cast<cvm::real>(b.jacobian_dim)) / 2.0;
+  cvm::real z_plus = 0.0;
+  bool const ok = b.find_contour_side(b.z_hist[j], 1.0 / kT, +1, j, z_plus);
+  cvm::real const expected = L * b.z_max_dF_target / kT;
+  cvm::real const wrong    = L * (b.z_max_dF_target - 0.5 * kT * std::log(2.0)) / kT;
+  if (!ok) { std::cerr << "anchor bin integral: contour not found\n"; fails++; }
+  else if (!approx_eq(z_plus, expected, 1.5 * w)) {
+    std::cerr << "anchor bin integral: +crossing " << z_plus << " vs " << expected
+              << " (centre-referenced value would be " << wrong << ")\n"; fails++;
+  }
+  b.jacobian_dim = 0; b.jacobian_factor = 1.5; b.anchored = false; b.anchored_band = false;
+  return fails;
+}
+
 int main(int /*argc*/, char const * /*argv*/[])
 {
   // Spin up cvmodule via proxy_stub so cvmodule->error / log don't crash.
@@ -671,12 +1009,22 @@ int main(int /*argc*/, char const * /*argv*/[])
   fails += test_find_contour_vanilla(b);           std::cout << "find_contour_vanilla: " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
   fails += test_find_contour_anchored(b);          std::cout << "find_contour_anchored:" << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
   fails += test_jacobian_shift(b);                 std::cout << "jacobian_shift:     " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
+  fails += test_jacobian_shift_anchored(b);        std::cout << "jacobian_anchored:  " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
+  fails += test_refill_gate(b);                    std::cout << "refill_gate:        " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
+  fails += test_rebin_conserves(b);                std::cout << "rebin_conserves:    " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
+  fails += test_anchored_band(b);                  std::cout << "anchored_band:      " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
+  fails += test_anchor_tie_guard_jacobian(b);      std::cout << "anchor_tie_guard_jac:" << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
+  fails += test_anchor_bin_integral_dperp1(b);     std::cout << "anchor_bin_integral: " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
   fails += test_fallback_formula(b);               std::cout << "fallback_formula:   " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
   fails += test_widen_detector(b);                 std::cout << "widen_detector:     " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
   fails += test_zfloor_relax(b);                   std::cout << "zfloor_relax:       " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
   fails += test_zhist_autorange(b);                std::cout << "zhist_autorange:    " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
   fails += test_2d_pmf_output(b);                  std::cout << "2d_pmf_output:      " << (fails > prev ? "FAIL" : "ok") << "\n"; prev = fails;
   fails += test_state_roundtrip(cvmodule);         std::cout << "state_roundtrip:    " << (fails > prev ? "FAIL" : "ok") << "\n";
+  prev = fails;
+  fails += test_text_state_geometry(cvmodule);     std::cout << "text_state_geometry:" << (fails > prev ? "FAIL" : "ok") << "\n";
+  prev = fails;
+  fails += test_diagnostic_outputs(cvmodule);      std::cout << "diagnostic_outputs: " << (fails > prev ? "FAIL" : "ok") << "\n";
 
   // proxy intentionally not deleted — leaking on test exit avoids the
   // colvarbias destructor chain trying to reference a partly-torn-down

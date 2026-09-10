@@ -537,6 +537,8 @@ int colvarbias_pathtube::init(std::string const &conf)
 
   // ---- NEW (spec §6) ----
   get_keyval(conf, "anchored",            anchored,             anchored);
+  get_keyval(conf, "anchoredBand",        anchored_band,        anchored_band);
+  get_keyval(conf, "anchorMinFraction",   anchor_min_fraction,  anchor_min_fraction);
   get_keyval(conf, "freezeTube",          frozen,               frozen);
   get_keyval(conf, "adiabaticEnvelope",   adiabatic_envelope,   adiabatic_envelope);
   get_keyval(conf, "lowerWall",           lower_wall,           lower_wall);
@@ -550,6 +552,12 @@ int colvarbias_pathtube::init(std::string const &conf)
   // ---- Output ----
   get_keyval(conf, "outputEnvelope",    output_envelope,     output_envelope);
   get_keyval(conf, "outputProfileFreq", output_profile_freq, output_profile_freq);
+  // Bias output scheduling is owned by colvarbias::output_freq. Without
+  // propagating this pathtube-specific keyword, profiles are written at the
+  // generic restart frequency instead of outputProfileFreq.
+  if (output_profile_freq > 0) {
+    output_freq = output_profile_freq;
+  }
   get_keyval(conf, "outputProfileFile", output_profile_file,
              std::string(name + ".profile"));
   get_keyval(conf, "output2DPmfFile",   output_2d_pmf_file, std::string(""));
@@ -674,6 +682,7 @@ int colvarbias_pathtube::init(std::string const &conf)
 
   // ---- Allocate per-bin arrays ----
   z_max_plus.assign(n_bins, z_max_initial);
+  hist_refilling.assign(n_bins, 0);
   z_max_minus.assign(n_bins, z_max_initial);
   z_max_plus_ref.assign(n_bins, z_max_initial);
   z_max_minus_ref.assign(n_bins, z_max_initial);
@@ -953,15 +962,12 @@ int colvarbias_pathtube::update()
   last_dz          = dz;
   last_wall_active = wall_active_now;
 
-  // [NEW spec §6.3] freezeTube short-circuit: skip every adaptation
-  // path. Walls remain active, accumulators still ran above; only
-  // envelope mutation is suppressed.
-  if (frozen) return COLVARS_OK;
-
-  // 9. Adapt branches.
+  // 9. Adapt branches. freezeTube suppresses envelope mutation but does not
+  // suppress trajectory/history diagnostics.
   cvm::step_number const step = cvmodule->step_absolute();
   bool const adapt_window_open =
        (mode == MODE_ADAPTIVE)
+    && !frozen
     && (step > 0)
     && (step >= adapt_start_steps)
     && ((adapt_stride > 0) ? (step % adapt_stride == 0) : false);
@@ -993,7 +999,19 @@ int colvarbias_pathtube::update()
     }
   }
 
-  return COLVARS_OK;
+  // 10. Optional convergence diagnostics.
+  int error_code = COLVARS_OK;
+  if (output_history && history_freq > 0 && step > 0 &&
+      (step % history_freq == 0)) {
+    std::vector<cvm::real> snap;
+    error_code |= emit_history_row(&snap);
+    if (output_evaluation) {
+      z_max_snapshots.push_back(std::move(snap));
+      error_code |= emit_eval_row();
+    }
+  }
+
+  return error_code;
 }
 
 
@@ -1064,9 +1082,12 @@ std::string const colvarbias_pathtube::get_state_params() const
   // NEW (spec §6) — flagged so a state from a flag-enabled run can't
   // be silently loaded into a flag-disabled run.
   os << "    anchored "          << (anchored ? "yes" : "no") << "\n";
+  os << "    anchoredBand "      << (anchored_band ? "yes" : "no") << "\n";
+  os << "    anchorMinFraction " << anchor_min_fraction << "\n";
   os << "    freezeTube "        << (frozen   ? "yes" : "no") << "\n";
   os << "    jacobianDim "       << jacobian_dim          << "\n";
   os << "    flatPmfWidenAfter " << flat_pmf_widen_after  << "\n";
+  os << "    stateFormatVersion 2\n";
   os << "    flatPmfWidenFactor " << std::setprecision(17)
                                   << flat_pmf_widen_factor << "\n";
   os << "    flatPmfMaxWidens " << flat_pmf_max_widens   << "\n";
@@ -1160,6 +1181,20 @@ int colvarbias_pathtube::set_state_params(std::string const &conf)
                            cvm::to_str(jacobian_dim) + ".\n",
                            COLVARS_INPUT_ERROR);
   }
+
+  // Version 1 state stores the auto-ranged histogram geometry; version 2
+  // also stores convergence-evaluation snapshots. Legacy state is accepted,
+  // but its histogram must be rebuilt on the current geometry after the
+  // running moments have been read (see below).
+  state_format_version = 0;
+  colvarparse::get_keyval(conf, "stateFormatVersion", state_format_version,
+                          0, colvarparse::parse_silent);
+  if (state_format_version < 0 || state_format_version > 2) {
+    return cvmodule->error("Error: unsupported pathtube stateFormatVersion=" +
+                           cvm::to_str(state_format_version) + ".\n",
+                           COLVARS_INPUT_ERROR);
+  }
+
   // freezeTube, flatPmf* are read but not enforced — they can change
   // across restarts without invalidating prior accumulated state.
 
@@ -1184,6 +1219,10 @@ OST &colvarbias_pathtube::write_state_data_template_(OST &os)
   if (mode == MODE_ADAPTIVE) {
     os << n_z_hist_bins << " " << wall_hits_window << " "
        << total_hits_window << "\n";
+    // Counts are meaningful only together with the bin geometry. This is
+    // per-s-bin when zHistAutoRange is enabled.
+    for (size_t j = 0; j < n_bins; j++)
+      os << z_hist_lo[j] << " " << z_hist_bin_width[j] << "\n";
     for (size_t j = 0; j < n_bins; j++) {
       for (size_t k = 0; k < n_z_hist_bins; k++) {
         os << z_hist[j][k] << ((k + 1 == n_z_hist_bins) ? "\n" : " ");
@@ -1211,6 +1250,11 @@ OST &colvarbias_pathtube::write_state_data_template_(OST &os)
        << z_max_minus_avg[j]                           << " "
        << z_max_avg_weight[j]                          << "\n";
   }
+  os << z_max_snapshots.size() << "\n";
+  for (auto const &snapshot : z_max_snapshots) {
+    for (size_t j = 0; j < n_bins; j++)
+      os << snapshot[j] << ((j + 1 == n_bins) ? "\n" : " ");
+  }
 
   return os;
 }
@@ -1232,6 +1276,7 @@ colvarbias_pathtube::write_state_data_template_<cvm::memory_stream>(
   if (mode == MODE_ADAPTIVE) {
     os << static_cast<size_t>(n_z_hist_bins)
        << wall_hits_window << total_hits_window;
+    os << z_hist_lo << z_hist_bin_width;
     for (size_t j = 0; j < n_bins; j++) os << z_hist[j];
     os << dz_sum_long << dz_sq_long << dz_weight_long
        << dz_sq_window << dz_weight_window;
@@ -1244,6 +1289,8 @@ colvarbias_pathtube::write_state_data_template_<cvm::memory_stream>(
   write_state_data_key(os, "pathtube_avg");
   os << contour_fail_streak << flat_pmf_widen_counter
      << z_max_plus_avg << z_max_minus_avg << z_max_avg_weight;
+  os << z_max_snapshots.size();
+  for (auto const &snapshot : z_max_snapshots) os << snapshot;
   return os;
 }
 
@@ -1284,6 +1331,19 @@ IST &colvarbias_pathtube::read_state_data_template_(IST &is)
       return is;
     }
     if (mode == MODE_ADAPTIVE) {
+      if (state_format_version >= 1) {
+        for (size_t j = 0; j < n_bins; j++) {
+          if (!(is >> z_hist_lo[j] >> z_hist_bin_width[j]) ||
+              !(z_hist_bin_width[j] > 0.0) ||
+              !std::isfinite(z_hist_lo[j]) ||
+              !std::isfinite(z_hist_bin_width[j])) {
+            cvmodule->error("Error: pathtube failed to read valid histogram "
+                            "geometry for bin " + cvm::to_str(j) + ".\n",
+                            COLVARS_INPUT_ERROR);
+            return is;
+          }
+        }
+      }
       for (size_t j = 0; j < n_bins; j++) {
         for (size_t k = 0; k < n_z_hist_bins; k++) {
           if (!(is >> z_hist[j][k])) {
@@ -1301,6 +1361,21 @@ IST &colvarbias_pathtube::read_state_data_template_(IST &is)
                           "for bin " + cvm::to_str(j) + ".\n",
                           COLVARS_INPUT_ERROR);
           return is;
+        }
+      }
+      if (state_format_version == 0 && z_hist_auto_range) {
+        cvmodule->log("Warning: pathtube bias \"" + name +
+                      "\" loaded a legacy state without auto-range histogram "
+                      "geometry; rebuilding each histogram window from its "
+                      "running moments and discarding incompatible binned "
+                      "counts.\n");
+        for (size_t j = 0; j < n_bins; j++) {
+          if (dz_weight_long[j] > 0.0) {
+            z_hist_bin_width[j] = 0.0;
+            update_z_hist_range(j);
+          } else {
+            std::fill(z_hist[j].begin(), z_hist[j].end(), 0.0);
+          }
         }
       }
     } else {
@@ -1327,6 +1402,24 @@ IST &colvarbias_pathtube::read_state_data_template_(IST &is)
     }
     contour_fail_streak[j]    = static_cast<int32_t>(streak_in);
     flat_pmf_widen_counter[j] = static_cast<int32_t>(widen_in);
+  }
+  if (state_format_version >= 2) {
+    size_t n_snapshots = 0;
+    if (!(is >> n_snapshots) || n_snapshots > 1000000) {
+      cvmodule->error("Error: pathtube invalid evaluation snapshot count.\n",
+                      COLVARS_INPUT_ERROR);
+      return is;
+    }
+    z_max_snapshots.assign(n_snapshots, std::vector<cvm::real>(n_bins, 0.0));
+    for (size_t k = 0; k < n_snapshots; k++) {
+      for (size_t j = 0; j < n_bins; j++) {
+        if (!(is >> z_max_snapshots[k][j])) {
+          cvmodule->error("Error: pathtube failed to read evaluation snapshot.\n",
+                          COLVARS_INPUT_ERROR);
+          return is;
+        }
+      }
+    }
   }
   return is;
 }
@@ -1360,9 +1453,27 @@ colvarbias_pathtube::read_state_data_template_<cvm::memory_stream>(
       return is;
     }
     if (mode == MODE_ADAPTIVE) {
+      if (state_format_version >= 1) {
+        is >> z_hist_lo >> z_hist_bin_width;
+        if (z_hist_lo.size() != n_bins || z_hist_bin_width.size() != n_bins) {
+          cvmodule->error("Error: pathtube histogram geometry size mismatch.\n",
+                          COLVARS_INPUT_ERROR);
+          return is;
+        }
+      }
       for (size_t j = 0; j < n_bins; j++) is >> z_hist[j];
       is >> dz_sum_long >> dz_sq_long >> dz_weight_long
          >> dz_sq_window >> dz_weight_window;
+      if (state_format_version == 0 && z_hist_auto_range) {
+        for (size_t j = 0; j < n_bins; j++) {
+          if (dz_weight_long[j] > 0.0) {
+            z_hist_bin_width[j] = 0.0;
+            update_z_hist_range(j);
+          } else {
+            std::fill(z_hist[j].begin(), z_hist[j].end(), 0.0);
+          }
+        }
+      }
     } else {
       std::vector<cvm::real> tmp;
       for (size_t j = 0; j < n_bins; j++) is >> tmp;
@@ -1373,6 +1484,24 @@ colvarbias_pathtube::read_state_data_template_<cvm::memory_stream>(
   if (!read_state_data_key(is, "pathtube_avg")) return is;
   is >> contour_fail_streak >> flat_pmf_widen_counter
      >> z_max_plus_avg >> z_max_minus_avg >> z_max_avg_weight;
+  if (state_format_version >= 2) {
+    size_t n_snapshots = 0;
+    is >> n_snapshots;
+    if (n_snapshots > 1000000) {
+      cvmodule->error("Error: pathtube invalid evaluation snapshot count.\n",
+                      COLVARS_INPUT_ERROR);
+      return is;
+    }
+    z_max_snapshots.assign(n_snapshots, std::vector<cvm::real>());
+    for (size_t k = 0; k < n_snapshots; k++) {
+      is >> z_max_snapshots[k];
+      if (z_max_snapshots[k].size() != n_bins) {
+        cvmodule->error("Error: pathtube evaluation snapshot size mismatch.\n",
+                        COLVARS_INPUT_ERROR);
+        return is;
+      }
+    }
+  }
   return is;
 }
 
@@ -1430,7 +1559,12 @@ cvm::real colvarbias_pathtube::jacobian_shift(size_t j, cvm::real dz_val) const
   cvm::real const half_w      = 0.5 * bin_w;
   cvm::real const jac_dz_ref  = 0.25 * bin_w;
   cvm::real dz_ref;
-  if (std::fabs(peak_center) < half_w) {
+  if (anchored || std::fabs(peak_center) < half_w) {
+    // Anchored: F_hat is referenced to the dz=0 bin (the path point), so
+    // the Jacobian term must be referenced there too. Referencing it to a
+    // far-off histogram peak makes -factor*kT*ln(dz/dz_ref) O(1 kcal/mol)
+    // positive at small dz and the walk from the anchor hits dF_target one
+    // bin out (observed: 24% of NANMA columns collapsed to ~20 deg^2).
     dz_ref = jac_dz_ref;
   } else {
     dz_ref = std::max(std::fabs(peak_center), jac_dz_ref);
@@ -1457,16 +1591,70 @@ bool colvarbias_pathtube::find_contour_side(std::vector<cvm::real> const &H,
   cvm::real const H_floor = 1.0e-6 * H_max;
   cvm::real const kT      = (beta > 0.0) ? (1.0 / beta) : kT_phys;
 
-  long const k_anchor = z_bin_of(0.0, j);
-  bool const have_anchor = (anchored && k_anchor >= 0 &&
-                            k_anchor < static_cast<long>(H.size()));
+  // Anchor bin = the bin holding dz = 0 (the path point). The auto-range
+  // window is symmetric about 0, so dz = 0 sits EXACTLY on a bin edge and
+  // floor((0 - lo)/w) is a floating-point tie that can land in the [-w, 0]
+  // bin. For a radial dz (>= 0, d_perp >= 2) that bin is never populated:
+  // the reference then falls to H_floor, the band's lower threshold fires
+  // on the first step and the wall collapses to zMaxMin (26 Aug 2026:
+  // ~10% of 3-D/4-D toy columns). Break the tie toward the bin whose
+  // lower edge is >= 0; for a dz strictly inside a bin the epsilon is
+  // irrelevant.
+  long k_anchor = -1;
+  if (anchored && j < z_hist_bin_width.size() && z_hist_bin_width[j] > 0.0) {
+    cvm::real const x = (0.0 - z_hist_lo[j]) / z_hist_bin_width[j];
+    long const k = static_cast<long>(std::floor(x + 1.0e-6));
+    if (k >= 0 && k < static_cast<long>(H.size())) k_anchor = k;
+  }
+  bool have_anchor = (anchored && k_anchor >= 0);
+  // Sparse-anchor guard: an anchor bin far below the peak (empty bin, or a
+  // Jacobian-suppressed on-path bin early in the run) cannot serve as the
+  // reference level; use the legacy peak reference for this update.
+  if (have_anchor &&
+      H[static_cast<size_t>(k_anchor)] < anchor_min_fraction * H_max) {
+    have_anchor = false;
+  }
 
   // Reference height for F_hat.
   cvm::real H_ref;
   if (have_anchor) {
+    // Reference = the anchor bin itself (the path point). Do NOT average
+    // with neighbours: the inward neighbour is often nearly empty (dz < 0
+    // is rarely visited in some columns) and pulls the reference down,
+    // which lowers F_hat everywhere and makes the band's lower threshold
+    // fire spuriously (25 Aug 2026: 57 collapsed bins from that).
     H_ref = std::max(H[static_cast<size_t>(k_anchor)], H_floor);
   } else {
     H_ref = H_max;
+  }
+  // Jacobian term referenced at the anchor centre so that F_hat(anchor) = 0
+  // exactly: with dz_ref = bin/4 the shift at the anchor centre (dz = bin/2)
+  // is factor*kT*ln 2, which for d_perp = 3 lowered the reference level and
+  // made the walls 12-40% too tight (26 Aug 2026, 4-D toy). Unanchored:
+  // jacobian_shift is already zero at the peak.
+  // The anchor bin's COUNT is a bin integral, not a point value. For a
+  // density ~ dz^{-f} (f = jacobian_factor; f = +1/2 for d_perp = 1 in the
+  // squared metric, where the density diverges at the path) the integral
+  // over the populated part [0, a] of the anchor bin equals the point value
+  // at dz_eff = [w (1-f) a^{f-1}]^{1/f} (a = upper edge of the anchor bin),
+  // NOT at the bin centre: for f = 1/2, a = w this is w/4 (the centre would
+  // make F_hat(anchor) too low by kT/2 ln 2 and every d_perp = 1 wall hit
+  // dF* about 0.35 kT too early -- 27 Aug 2026: 2-D toys captured 0.76
+  // instead of erf(1) = 0.84 at dF* = 1 kT, independent of bin width); for
+  // f = -1/2 (d_perp = 3) it is 0.444 w, close to the centre. Reference
+  // the Jacobian term there so that F_hat(anchor) is the true path level.
+  cvm::real jac_anchor = 0.0;
+  if (have_anchor && jacobian_dim > 0 && jacobian_factor != 0.0 &&
+      j < z_hist_bin_width.size()) {
+    cvm::real const w = z_hist_bin_width[j];
+    cvm::real const f = jacobian_factor;
+    cvm::real const a = z_hist_lo[j] +
+      (static_cast<cvm::real>(k_anchor) + 1.0) * w;
+    cvm::real dz_eff = z_bin_center(static_cast<size_t>(k_anchor), j);
+    if (f < 1.0 && a > 0.0 && w > 0.0) {
+      dz_eff = std::pow(w * (1.0 - f) * std::pow(a, f - 1.0), 1.0 / f);
+    }
+    jac_anchor = jacobian_shift(j, dz_eff);
   }
 
   long const k_start = have_anchor ? k_anchor : static_cast<long>(k_argmax);
@@ -1478,7 +1666,8 @@ bool colvarbias_pathtube::find_contour_side(std::vector<cvm::real> const &H,
     cvm::real const Hk = std::max(H[static_cast<size_t>(k)], H_floor);
     cvm::real const F_raw = -kT * std::log(Hk / H_ref);
     if (j == static_cast<size_t>(-1) || jacobian_dim <= 0) return F_raw;
-    return F_raw - jacobian_shift(j, z_bin_center(static_cast<size_t>(k), j));
+    return F_raw - (jacobian_shift(j, z_bin_center(static_cast<size_t>(k), j))
+                    - jac_anchor);
   };
 
   cvm::real F_prev = 0.0;
@@ -1491,9 +1680,15 @@ bool colvarbias_pathtube::find_contour_side(std::vector<cvm::real> const &H,
     // and walking outward we take the OUTER rise past any off-center valley
     // (F dipping below the center is inside the tube, not a wall). When not
     // anchored the reference is the histogram peak. Same condition either way.
-    bool const hit = (Fk >= z_max_dF_target);
+    // Anchored band: leave the tube when F_hat departs from the path level
+    // by dF_target in EITHER direction (paper: contour |F_hat(dz)-F_hat(0)| =
+    // dF*). Legacy / unanchored: outer rise only.
+    bool const hit = (have_anchor && anchored_band)
+                       ? (std::fabs(Fk) >= z_max_dF_target)
+                       : (Fk >= z_max_dF_target);
     if (hit) {
-      cvm::real const target = z_max_dF_target;
+      cvm::real const target = (have_anchor && anchored_band && Fk < 0.0)
+                                 ? -z_max_dF_target : z_max_dF_target;
       cvm::real const denom = Fk - F_prev;
       cvm::real t = (std::fabs(denom) > 0.0)
                      ? (target - F_prev) / denom
@@ -1568,15 +1763,56 @@ void colvarbias_pathtube::update_z_hist_range(size_t j)
     if (ratio > 0.67 && ratio < 1.5) return;   // close enough: keep current bins
   }
 
+  // Re-bin by overlap instead of discarding the counts: each old bin's
+  // weight is spread over the new bins in proportion to the interval
+  // overlap. Weight is conserved (except for any part of the old window
+  // that falls outside the new one, which z_bin_of would drop anyway);
+  // the blur is at most half an old bin, below the contour's own noise,
+  // and the histogram stays continuous in time. Previously the histogram
+  // was zeroed here, which left the contour estimator running on a
+  // near-empty column (single-bin wall collapse, 25 Aug 2026 diagnosis).
+  std::vector<cvm::real> rebinned(z_hist[j].size(), 0.0);
+  if (cur_width > 0.0) {
+    cvm::real const lo_old = z_hist_lo[j];
+    for (size_t k = 0; k < z_hist[j].size(); k++) {
+      cvm::real const hk = z_hist[j][k];
+      if (!(hk > 0.0)) continue;
+      cvm::real const a = lo_old + static_cast<cvm::real>(k) * cur_width;
+      cvm::real const b = a + cur_width;
+      long const k0 = std::max(0L, static_cast<long>(std::floor((a - lo) / new_width)));
+      long const k1 = std::min(static_cast<long>(rebinned.size()) - 1,
+                               static_cast<long>(std::floor((b - lo) / new_width)));
+      for (long m = k0; m <= k1; m++) {
+        cvm::real const na = lo + static_cast<cvm::real>(m) * new_width;
+        cvm::real const ov = std::min(b, na + new_width) - std::max(a, na);
+        if (ov > 0.0) rebinned[static_cast<size_t>(m)] += hk * ov / cur_width;
+      }
+    }
+  }
   z_hist_lo[j]           = lo;
   z_hist_bin_width[j]    = new_width;
-  std::fill(z_hist[j].begin(), z_hist[j].end(), 0.0);   // re-bin from scratch
-  contour_fail_streak[j] = 0;   // an empty (refilling) histogram is not a flat PMF
+  z_hist[j].swap(rebinned);
+  contour_fail_streak[j] = 0;
 }
 
 
 void colvarbias_pathtube::adapt_contour_bin(size_t j)
 {
+  // Refill gate. zHistAutoRange zeroes the binned histogram when it
+  // re-ranges a column (the running moments survive, so dz_weight_long
+  // still passes minSamples). A contour read from a near-empty histogram
+  // stops at the first empty bin beyond the peak (H_floor ~ 8 kcal/mol)
+  // and collapses the target to ~one bin; the wall then relaxes to it.
+  // Hold the wall of a column that was zeroed by a re-range until its
+  // histogram has refilled to minSamples; columns that are empty for any
+  // other reason keep the designed fallback/widen behaviour.
+  if (j < hist_refilling.size() && hist_refilling[j]) {
+    cvm::real h_sum = 0.0;
+    for (size_t k = 0; k < z_hist[j].size(); k++) h_sum += z_hist[j][k];
+    if (h_sum < n_min) return;
+    hist_refilling[j] = 0;
+  }
+
   cvm::real const lam     = std::min(cvm::real(1.0),
                                      static_cast<cvm::real>(adapt_stride)
                                       / adapt_relax_time);
@@ -2035,9 +2271,177 @@ int colvarbias_pathtube::init_z_floor_from_path_file(std::string const &fname)
 
 int colvarbias_pathtube::emit_history_row(std::vector<cvm::real> *snap)
 {
-  (void)snap;
+  if (snap != nullptr) *snap = z_max_plus;
+
+  cvm::real sum_zp = 0.0, sum_zp2 = 0.0;
+  cvm::real min_n = (n_bins > 0) ? n_samp[0] : 0.0;
+  size_t n_locked = 0, n_wall_rail = 0;
+  cvm::real const tol_lo = z_max_min + 0.05 * (z_max_max - z_max_min);
+  cvm::real const tol_hi = z_max_max - 0.05 * (z_max_max - z_max_min);
+  for (size_t j = 0; j < n_bins; j++) {
+    min_n = std::min(min_n, n_samp[j]);
+    if (n_samp[j] < n_full) n_locked++;
+    sum_zp  += z_max_plus[j];
+    sum_zp2 += z_max_plus[j] * z_max_plus[j];
+    if (z_max_plus[j] <= tol_lo || z_max_plus[j] >= tol_hi) n_wall_rail++;
+  }
+  cvm::real const mean_zp = (n_bins > 0) ? sum_zp / n_bins : 0.0;
+  cvm::real const var_zp  = (n_bins > 0)
+    ? std::max(cvm::real(0.0), sum_zp2 / n_bins - mean_zp * mean_zp)
+    : 0.0;
+
+  cvm::real zsq_acc = 0.0;
+  size_t zsq_n = 0;
+  for (size_t j = 0; j < n_bins; j++) {
+    if (dz_weight_window[j] > 0.0) {
+      zsq_acc += dz_sq_window[j] / dz_weight_window[j];
+      zsq_n++;
+    }
+  }
+  cvm::real const mean_dzsq = (zsq_n > 0) ? zsq_acc / zsq_n : 0.0;
+  cvm::real const wall_active_frac = (total_hits_window > 0)
+    ? static_cast<cvm::real>(wall_hits_window) /
+      static_cast<cvm::real>(total_hits_window)
+    : 0.0;
+
+  std::ostream &os = cvmodule->proxy->output_stream(output_history_file,
+                                                    "pathtube history file");
+  if (!os) {
+    return cvmodule->error("Error: pathtube cannot open history file \"" +
+                           output_history_file + "\".\n", COLVARS_FILE_ERROR);
+  }
+  if (!history_header_written) {
+    os << "# step  mean_zMaxPlus  std_zMaxPlus  min_Nsamp  frac_locked  "
+          "frac_at_rail  mean_dzsq  wall_active\n";
+    history_header_written = true;
+  }
+  os.setf(std::ios::scientific, std::ios::floatfield);
+  os << cvmodule->step_absolute() << " "
+     << std::setprecision(8) << mean_zp << " "
+     << std::setprecision(8) << std::sqrt(var_zp) << " "
+     << std::setprecision(8) << min_n << " "
+     << std::setprecision(6) << static_cast<cvm::real>(n_locked) / n_bins << " "
+     << std::setprecision(6) << static_cast<cvm::real>(n_wall_rail) / n_bins << " "
+     << std::setprecision(8) << mean_dzsq << " "
+     << std::setprecision(6) << wall_active_frac << "\n";
+  cvmodule->proxy->flush_output_stream(output_history_file);
+
+  std::fill(dz_sq_window.begin(), dz_sq_window.end(), 0.0);
+  std::fill(dz_weight_window.begin(), dz_weight_window.end(), 0.0);
+  wall_hits_window = 0;
+  total_hits_window = 0;
   return COLVARS_OK;
 }
 
 
-int colvarbias_pathtube::emit_eval_row() { return COLVARS_OK; }
+int colvarbias_pathtube::emit_eval_row()
+{
+  size_t const K = z_max_snapshots.size();
+  std::ostream &os = cvmodule->proxy->output_stream(output_eval_file,
+                                                    "pathtube eval file");
+  if (!os) {
+    return cvmodule->error("Error: pathtube cannot open evaluation file \"" +
+                           output_eval_file + "\".\n", COLVARS_FILE_ERROR);
+  }
+  if (!eval_header_written) {
+    os << "# step  n_snap  delta_inst  delta_quarter  two_half_RMSE  "
+          "two_half_R2  max_tau_int  eff_n_snap  converged\n";
+    eval_header_written = true;
+  }
+  os.setf(std::ios::scientific, std::ios::floatfield);
+
+  auto window_mean = [&](size_t a, size_t b) {
+    std::vector<cvm::real> m(n_bins, 0.0);
+    if (b <= a) return m;
+    for (size_t k = a; k < b; k++)
+      for (size_t j = 0; j < n_bins; j++) m[j] += z_max_snapshots[k][j];
+    cvm::real const inv = 1.0 / static_cast<cvm::real>(b - a);
+    for (size_t j = 0; j < n_bins; j++) m[j] *= inv;
+    return m;
+  };
+  auto rms_rel = [&](std::vector<cvm::real> const &a,
+                     std::vector<cvm::real> const &b) {
+    cvm::real ssq = 0.0, mean = 0.0;
+    for (size_t j = 0; j < n_bins; j++) {
+      cvm::real const d = a[j] - b[j];
+      ssq += d * d;
+      mean += 0.5 * (a[j] + b[j]);
+    }
+    cvm::real const denom = (n_bins > 0) ? std::fabs(mean / n_bins) : 1.0;
+    return std::sqrt(ssq / std::max<size_t>(1, n_bins)) /
+           std::max<cvm::real>(denom, 1.0e-30);
+  };
+
+  cvm::real delta_inst = 0.0, delta_quarter = 0.0;
+  cvm::real two_half_RMSE = 0.0, two_half_R2 = 0.0, max_tau_int = 1.0;
+  if (K >= 2) delta_inst = rms_rel(z_max_snapshots[K-1], z_max_snapshots[K-2]);
+  if (K >= 4) {
+    std::vector<cvm::real> const h1 = window_mean(0, K/2);
+    std::vector<cvm::real> const h2 = window_mean(K/2, K);
+    two_half_RMSE = rms_rel(h1, h2);
+    cvm::real ss_res = 0.0, ss_tot = 0.0, mean2 = 0.0;
+    for (size_t j = 0; j < n_bins; j++) mean2 += h2[j];
+    mean2 /= std::max<size_t>(1, n_bins);
+    for (size_t j = 0; j < n_bins; j++) {
+      ss_res += (h1[j] - h2[j]) * (h1[j] - h2[j]);
+      ss_tot += (h2[j] - mean2) * (h2[j] - mean2);
+    }
+    two_half_R2 = (ss_tot > 0.0) ? 1.0 - ss_res / ss_tot : 0.0;
+    std::vector<cvm::real> const q3 = window_mean(K/2, 3*K/4);
+    std::vector<cvm::real> const q4 = window_mean(3*K/4, K);
+    delta_quarter = rms_rel(q3, q4);
+  }
+  if (K >= 8) {
+    for (size_t j = 0; j < n_bins; j++) {
+      cvm::real mean_j = 0.0;
+      for (size_t k = 0; k < K; k++) mean_j += z_max_snapshots[k][j];
+      mean_j /= K;
+      cvm::real var_j = 0.0;
+      for (size_t k = 0; k < K; k++) {
+        cvm::real const d = z_max_snapshots[k][j] - mean_j;
+        var_j += d * d;
+      }
+      var_j /= K;
+      if (var_j <= 0.0) continue;
+      cvm::real tau = 1.0;
+      for (size_t lag = 1; lag < K/2; lag++) {
+        cvm::real c = 0.0;
+        for (size_t k = 0; k + lag < K; k++) {
+          c += (z_max_snapshots[k][j] - mean_j) *
+               (z_max_snapshots[k+lag][j] - mean_j);
+        }
+        c /= (K - lag) * var_j;
+        if (c < 0.0) break;
+        tau += 2.0 * c;
+      }
+      max_tau_int = std::max(max_tau_int, tau);
+    }
+  }
+
+  // max_tau_int is measured in envelope-snapshot intervals, so its effective
+  // sample count must use the number of snapshots, not the raw per-bin MD
+  // visitation count (the two quantities have different units).
+  cvm::real const eff_n = static_cast<cvm::real>(K) /
+    (2.0 * std::max<cvm::real>(1.0, max_tau_int));
+
+  size_t n_locked = 0, n_rail = 0;
+  cvm::real const tol_lo = z_max_min + 0.05 * (z_max_max - z_max_min);
+  cvm::real const tol_hi = z_max_max - 0.05 * (z_max_max - z_max_min);
+  for (size_t j = 0; j < n_bins; j++) {
+    if (n_samp[j] < n_full) n_locked++;
+    if (z_max_plus[j] <= tol_lo || z_max_plus[j] >= tol_hi) n_rail++;
+  }
+  int const converged = (n_locked == 0 && n_rail == 0 && K >= 4 &&
+                         two_half_RMSE < 0.05 && delta_quarter < 0.05) ? 1 : 0;
+
+  os << cvmodule->step_absolute() << " " << K << " "
+     << std::setprecision(6) << delta_inst << " "
+     << std::setprecision(6) << delta_quarter << " "
+     << std::setprecision(6) << two_half_RMSE << " "
+     << std::setprecision(6) << two_half_R2 << " "
+     << std::setprecision(6) << max_tau_int << " "
+     << std::setprecision(8) << eff_n << " "
+     << converged << "\n";
+  cvmodule->proxy->flush_output_stream(output_eval_file);
+  return COLVARS_OK;
+}

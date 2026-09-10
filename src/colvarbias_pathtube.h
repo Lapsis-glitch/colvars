@@ -141,6 +141,20 @@ protected:
 
   // ---- NEW: spec §6 flags ----
   bool      anchored             = false;
+  /// Anchored band: with `anchored`, the wall is placed where |F_hat(dz) -
+  /// F_hat(0)| first reaches dF_target -- the tube is a band around the PATH
+  /// in both free-energy directions (an off-path valley deeper than dF_target
+  /// is outside the tube). Off: legacy one-sided "outer rise" behaviour.
+  bool      anchored_band        = true;
+  /// Anchored reference guard: if the anchor (dz = 0) bin holds less than
+  /// this fraction of the column's peak count, the contour walk for that
+  /// update falls back to the legacy peak reference instead of measuring
+  /// F_hat against a Jacobian-suppressed or empty bin (26 Aug 2026).
+  cvm::real anchor_min_fraction  = 1.0e-4;
+  /// Per-bin flag: the binned histogram was zeroed by an auto-range
+  /// re-size and has not yet refilled to minSamples; adapt_contour_bin
+  /// holds the wall while it is set. Runtime only (not serialized).
+  std::vector<char> hist_refilling;
   bool      frozen               = false;
   /// If true, treat the per-bin envelope z_max(s) as a slowly-varying parameter:
   /// drop the d z_max/d s term from the wall's force on the progress colvar s, so
@@ -248,6 +262,12 @@ protected:
   // ---- Output header bookkeeping ----
   bool history_header_written = false;
   bool eval_header_written    = false;
+
+  // State format read from get/set_state_params(). Version 1 adds the
+  // per-s-bin auto-range geometry needed to interpret z_hist after restart;
+  // version 2 also preserves convergence-evaluation snapshots. Zero denotes
+  // a legacy state without either addition.
+  int state_format_version = 0;
 
   // ---- Last-step cache (for write_traj) ----
   cvm::real last_z_max_plus  = 0.0;
